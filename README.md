@@ -4,6 +4,10 @@
 
 项目默认可在完全离线的 Mock 模式运行；配置自己的数据源凭证后，也可使用 Alpaca News、Finnhub Quote / Company News 和 WallstreetCN 公开快讯。真实源不可用时，系统会明确显示缺少凭证、降级或断连状态，不会静默伪造实时数据。
 
+**在线演示：** [https://suzixuan.github.io/market-news-radar/](https://suzixuan.github.io/market-news-radar/)
+
+GitHub Pages 版本使用固定示例数据并明确标记“非实时”；完整数据链路需要按下文在本地启动后端。
+
 ## 主要功能
 
 - 四栏桌面工作区：导航、自选股、新闻流、详情与催化事件。
