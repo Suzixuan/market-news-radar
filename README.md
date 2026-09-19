@@ -8,6 +8,8 @@
 
 GitHub Pages 版本使用固定示例数据并明确标记“非实时”；完整数据链路需要按下文在本地启动后端。
 
+![Market News Radar GitHub Pages 静态演示](docs/assets/demo-page.png)
+
 ## 主要功能
 
 - 四栏桌面工作区：导航、自选股、新闻流、详情与催化事件。
