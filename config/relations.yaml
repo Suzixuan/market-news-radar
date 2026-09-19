@@ -1,0 +1,56 @@
+# 板块/产业链关联（计划书 §15）。Phase 0 只保证结构可解析并被测试读取；
+# relation 判定逻辑在 Phase 5 使用，不提前实现。
+
+version: 1
+
+sectors:
+  semiconductors:
+    symbols:
+      - NVDA
+      - INTC
+      - AVGO
+      - AMD
+      - TSM
+      - MU
+      - MRVL
+      - QCOM
+      - ARM
+    keywords:
+      - semiconductor
+      - chip
+      - ai accelerator
+  optical_networking:
+    symbols:
+      - LITE
+      - COHR
+      - AAOI
+      - GLW
+      - MRVL
+    keywords:
+      - optical
+      - fiber
+      - photonics
+      - transceiver
+      - data center interconnect
+  ai_infrastructure:
+    symbols:
+      - CRWV
+      - NBIS
+      - VRT
+      - ETN
+      - VST
+    keywords:
+      - ai infrastructure
+      - data center
+      - hyperscaler
+      - power
+
+peers:
+  GLW:
+    - LITE
+    - COHR
+    - AAOI
+  LITE:
+    - COHR
+    - AAOI
+    - GLW

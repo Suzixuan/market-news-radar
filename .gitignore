@@ -1,0 +1,38 @@
+# ---- Python / backend ----
+backend/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+backend/.env
+.env
+*.pem
+*.key
+
+# ---- Node / frontend ----
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/.env*.local
+*.tsbuildinfo
+
+# ---- 运行时产物（不入库） ----
+data/
+logs/
+smoke-evidence/
+.run/
+design-evidence/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# ---- 杂项 ----
+.DS_Store
+Thumbs.db
+*.log
+.idea/
+.vscode/

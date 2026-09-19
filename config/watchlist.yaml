@@ -1,0 +1,194 @@
+# 自选股清单（计划书 §7）。Phase 0 仅提供可解析的最小结构，不连接/校验 Moomoo。
+# 分组用于后续订阅行情；symbol_details 承载公司名、别名与所属分组。
+
+version: 1
+
+groups:
+  ai_core:
+    - NVDA
+    - INTC
+    - AAPL
+    - AVGO
+    - ORCL
+    - DELL
+    - GOOG
+    - SPCX
+    - TSLA
+    - AMZN
+    - META
+    - MSFT
+    - QCOM
+    - ARM
+    - AMD
+    - TSM
+  semiconductors:
+    - DRAM
+    - SMH
+    - MU
+    - SNDK
+    - SKHY
+    - LRCX
+    - KLAC
+    - AMAT
+    - WDC
+    - SOXL
+    - SOXS
+    - SOXX
+    - LYTE
+  ai_infrastructure:
+    - MRVL
+    - COHR
+    - NBIS
+    - VRT
+    - ETN
+    - ALAB
+    - GLW
+    - LITE
+    - CRWV
+    - AAOI
+    - AIPO
+    - IVES
+  crypto_equities_etfs:
+    - IBIT
+    - MSTR
+    - CRCL
+    - ETHA
+    - FBTC
+  energy:
+    - BE
+    - XLE
+    - VST
+  precious_metals:
+    - UGL
+    - IAU
+    - SIL
+    - GLD
+  software_security:
+    - CRWD
+    - IGV
+    - PLTR
+    - SNOW
+    - PANW
+    - NOW
+    - OKTA
+    - CRM
+
+group_labels:
+  ai_core: AI 核心股
+  semiconductors: 半导体与相关 ETF
+  ai_infrastructure: AI 基础设施
+  crypto_equities_etfs: 加密资产
+  energy: 能源
+  precious_metals: 黄金与贵金属
+  software_security: 软件与网络安全
+
+symbol_details:
+  NVDA:
+    company: Nvidia
+    aliases:
+      - NVIDIA
+      - Blackwell
+    person_aliases:
+      - Jensen Huang
+  INTC:
+    company: Intel
+  AAPL:
+    company: Apple
+  AVGO:
+    company: Broadcom
+  ORCL:
+    company: Oracle
+  DELL:
+    company: Dell
+  GOOG:
+    company: Google
+    aliases:
+      - Alphabet
+  SPCX:
+    company: SpaceX
+  TSLA:
+    company: Tesla
+  AMZN:
+    company: Amazon
+  META:
+    company: Meta
+  MSFT:
+    company: Microsoft
+  QCOM:
+    company: Qualcomm
+  ARM:
+    company: Arm
+  AMD:
+    company: AMD
+    aliases:
+      - Advanced Micro Devices
+  TSM:
+    company: TSMC
+    aliases:
+      - Taiwan Semiconductor
+  MU:
+    company: Micron
+  SNDK:
+    company: Sandisk
+  LRCX:
+    company: Lam Research
+  KLAC:
+    company: KLA
+  AMAT:
+    company: Applied Materials
+  WDC:
+    company: Western Digital
+  MRVL:
+    company: Marvell
+  COHR:
+    company: Coherent
+  NBIS:
+    company: Nebius
+  VRT:
+    company: Vertiv
+  ETN:
+    company: Eaton
+  ALAB:
+    company: Astera Labs
+  LITE:
+    company: Lumentum
+    aliases:
+      - Lumentum Holdings
+    groups:
+      - ai_infrastructure
+  GLW:
+    company: Corning
+    aliases:
+      - Corning Inc.
+    groups:
+      - ai_infrastructure
+  CRWV:
+    company: CoreWeave
+  AAOI:
+    company: Applied Optoelectronics
+  BE:
+    company: Bloom Energy
+  VST:
+    company: Vistra
+  MSTR:
+    company: Strategy
+    aliases:
+      - MicroStrategy
+  CRCL:
+    company: Circle
+  CRWD:
+    company: CrowdStrike
+  PLTR:
+    company: Palantir
+  SNOW:
+    company: Snowflake
+  PANW:
+    company: Palo Alto Networks
+    aliases:
+      - Palo Alto
+  NOW:
+    company: ServiceNow
+  OKTA:
+    company: Okta
+  CRM:
+    company: Salesforce

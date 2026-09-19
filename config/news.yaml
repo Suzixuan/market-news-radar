@@ -1,0 +1,70 @@
+# 新闻采集与催化判断配置（Phase 3–5）。所有阈值只来自配置，业务代码不硬编码。
+version: 1
+
+# 华尔街见闻 flash 回看窗口（分钟）
+lookback_minutes: 120
+
+# 搜索缓存 TTL（秒）
+cache_ttl_seconds: 300
+
+# 模糊去重相似度阈值（> 该值判为重复）
+dedup_similarity: 0.82
+
+# provider HTTP 总超时（秒）与响应体上限（字节）
+provider_timeout_seconds: 8
+response_max_bytes: 2000000
+
+# 单次搜索最多条数 / 关系补充查询上限 / evidence 上限 / 队列上限
+search_limit: 20
+max_relation_queries: 3
+max_evidence_items: 5
+investigation_queue_size: 100
+
+# Moomoo Search News 全局限流：任意 30 秒最多 10 次
+moomoo_requests_per_window: 10
+moomoo_window_seconds: 30
+
+# WallstreetCN 仅允许的固定公开页面（不登录、不传 Cookie/Token、不抓正文）
+wallstreetcn_public_url: https://wallstreetcn.com/live
+
+# ===== M8.1：无 OpenD 自选股新闻同步（全部可配置，默认保守） =====
+# 独立于 MoveEvent 的后台同步开关
+watchlist_sync_enabled: true
+news_coverage_window_hours: 24
+
+# 主源 Alpaca：查询窗口、重叠、分页与批量
+alpaca_lookback_minutes: 360
+sync_overlap_minutes: 10
+alpaca_page_limit: 50
+alpaca_max_pages: 2
+alpaca_symbols_per_request: 20
+# 周期（秒，常规 / 盘前盘后 / 休市）。当前无可靠交易日历，实际按常规档执行（见 API_LIMITATIONS.md）
+alpaca_interval_seconds: 120
+alpaca_prepost_interval_seconds: 300
+alpaca_closed_interval_seconds: 900
+# Alpaca 请求限流（保守值；真实套餐限额 UNVERIFIED UNTIL PM REAL SMOKE）
+alpaca_requests_per_window: 30
+alpaca_window_seconds: 60
+
+# 补充源 Finnhub Company News：窗口、每轮 symbol 轮转数与周期
+finnhub_news_lookback_days: 2
+finnhub_symbols_per_round: 2
+finnhub_max_items_per_symbol: 20
+finnhub_news_interval_seconds: 300
+finnhub_news_prepost_interval_seconds: 600
+finnhub_news_closed_interval_seconds: 1800
+finnhub_requests_per_window: 30
+finnhub_window_seconds: 60
+
+# Finnhub Quote：REST 轮询周期与限流
+finnhub_quote_poll_seconds: 30
+finnhub_quote_requests_per_window: 30
+finnhub_quote_window_seconds: 60
+
+# 优先刷新冷却、失败退避与抖动
+priority_cooldown_seconds: 60
+retry_base_seconds: 60
+retry_max_seconds: 900
+jitter_ratio: 0.2
+# stale 判定 = 该 provider 周期 × 倍数
+stale_after_multiplier: 3
