@@ -1,0 +1,18 @@
+{
+  "captured_at_utc": "2026-09-26T23:01:38.307387+00:00",
+  "is_final": false,
+  "started_at_pt": "2026-09-26T15:47:08.2348504-07:00",
+  "expected_finish_at_pt": "2026-09-28T15:47:08.2348504-07:00",
+  "rounds": 26,
+  "last_heartbeat": "2026-09-26T23:01:11+00:00",
+  "totals": {
+    "news_received": 21,
+    "candidates": 8,
+    "rule_critical": 0,
+    "suppressed_as_old_or_commentary": 0,
+    "would_send": 0,
+    "deduped": 0
+  },
+  "safe_rounds": 26,
+  "note": "Old PC running; this static code archive has no live logs, database, state or credentials."
+}

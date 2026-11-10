@@ -1,0 +1,874 @@
+"""Headless article scanner, decision processor, message formatter and outbox worker."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from time import perf_counter
+from typing import Any, Iterable
+from zoneinfo import ZoneInfo
+
+from app.alerts.decision import AlertDecision, DecisionService
+from app.alerts.novelty import (
+    EventNoveltyGate,
+    PriorStoryEvidence,
+    story_family,
+)
+from app.alerts.policy import NotificationPolicy, PolicyOutcome
+from app.alerts.rules import RuleAssessment
+from app.alerts.session import safe_news_session
+from app.alerts.store import AlertStore, OutboxItem, destination_key, normalize_tickers
+from app.alerts.telegram import TelegramSender, split_telegram_text
+from app.db.database import (
+    count_news_observations,
+    list_all_news_items_for_alerts,
+    list_news_observation_sources,
+    list_news_items,
+    list_news_items_by_ids,
+)
+from app.models.news import NewsItem
+
+
+_STORY_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_PROJECT_ANCHOR_RE = re.compile(r"\bproject\s+([a-z0-9][a-z0-9-]{2,})\b", re.IGNORECASE)
+_STORY_STOP_WORDS = {
+    "after", "and", "are", "but", "company", "concerns", "data", "for",
+    "from", "has", "have", "its", "new", "news", "on", "report", "reports",
+    "said", "says", "stock", "that", "the", "this", "to", "update", "with",
+}
+
+
+def _story_tokens(item: NewsItem) -> set[str]:
+    return {
+        token
+        for token in _STORY_TOKEN_RE.findall(f"{item.title} {item.raw_text or ''}".lower())
+        if len(token) > 2 and token not in _STORY_STOP_WORDS
+    }
+
+
+def _story_anchors(item: NewsItem) -> set[str]:
+    text = f"{item.title} {item.raw_text or ''}"
+    anchors = {f"project:{match.lower()}" for match in _PROJECT_ANCHOR_RE.findall(text)}
+    anchors.update(
+        f"amount:{amount.lower().replace(' ', '')}"
+        for amount in re.findall(
+            r"(?:\$|usd\s*)\d+(?:\.\d+)?\s*(?:million|billion|m|bn|b)?",
+            text,
+            flags=re.IGNORECASE,
+        )
+    )
+    return anchors
+
+
+def _same_rule_story(left: NewsItem, right: NewsItem, *, symbol_context=None) -> bool:
+    """Conservative rolling-story match used only to bridge clock/date boundaries."""
+    from app.alerts.breaking_evidence import extract_event, fact_identity
+    left_fact, right_fact = extract_event(left), extract_event(right)
+    concrete = left_fact and right_fact and left_fact.eligible and right_fact.eligible
+    if concrete:
+        if left_fact.kind != right_fact.kind:
+            return False
+        def roles(fact):
+            def normalized_entity(name):
+                name = re.sub(r"(?:,?\s+(?:Inc\.?|Incorporated|Corp\.?|Corporation|Ltd\.?|Limited|PLC))+$", "", name, flags=re.I)
+                return re.sub(r"[^a-z0-9]", "", name.casefold())
+            def identity(name):
+                normalized = normalized_entity(name)
+                for symbol, detail in (symbol_context or {}).items():
+                    aliases = detail.get("aliases", [])
+                    if isinstance(aliases, str):
+                        aliases = [aliases]
+                    if any(normalized == normalized_entity(str(alias))
+                           for alias in [symbol, detail.get("company", ""), *aliases] if alias):
+                        return symbol
+                return normalized
+            return tuple((role, identity(name)) for role, name in fact.actors)
+        if roles(left_fact) != roles(right_fact):
+            return False
+        if (left_fact.kind in {'financing_plan','bond_orderbook'}
+                and left_fact.evidence_field == right_fact.evidence_field == 'title'):
+            # Publisher wording is not a new issuance or a new order book.
+            def terms(fact):
+                from app.alerts.breaking_evidence import money_zh
+                currency = 'EUR' if '欧元债券' in fact.quote else 'USD' if '美元债券' in fact.quote else None
+                return fact.stage,currency,tuple(money_zh(v) for v in fact.money)
+            if terms(left_fact) == terms(right_fact):
+                return True
+        if left_fact.kind == "company_acquisition" or fact_identity(left_fact) == fact_identity(right_fact):
+            return True
+        if left_fact.kind == "issuer_offering" and left_fact.stage != right_fact.stage:
+            def instrument(fact):
+                return tuple(token for token in ("at-the-market", "common stock", "depositary shares") if token in fact.quote.casefold())
+            if instrument(left_fact) and instrument(left_fact) == instrument(right_fact) and set(left_fact.money) & set(right_fact.money):
+                return True
+    if left.url and right.url and left.url == right.url:
+        return True
+    anchors = _story_anchors(left) & _story_anchors(right)
+    if anchors and (not concrete or any(a.startswith("project:") for a in anchors)):
+        return True
+    left_tokens = _story_tokens(left)
+    right_tokens = _story_tokens(right)
+    if not left_tokens or not right_tokens:
+        return False
+    overlap = left_tokens & right_tokens
+    union = left_tokens | right_tokens
+    containment = len(overlap) / min(len(left_tokens), len(right_tokens))
+    return len(overlap) >= 4 and (len(overlap) / len(union) >= 0.4 or containment >= 0.6)
+
+
+def build_event_id(item: NewsItem, decision: AlertDecision) -> str:
+    symbol = decision.primary_symbols[0] if decision.primary_symbols else "UNKNOWN"
+    # The model's evidence-bound fact summary is closer to subject + action +
+    # object than a publisher headline.  It therefore lets three differently
+    # worded reprints converge while distinct facts for one ticker remain
+    # separate. This is ordinary duplicate suppression, not an exactly-once
+    # guarantee.
+    if decision.analysis_mode == "rule_fallback":
+        # Rules deliberately produce conservative, templated fact summaries.
+        # Group the two overlapping project-execution rules into one PT-day
+        # story family so "force majeure" and "data-center delay" coverage of
+        # the same event cannot create two main Telegram notifications. The day
+        # keeps a later independent event from being suppressed forever.
+        family = (
+            "project_execution"
+            if decision.rule_id in {"force_majeure", "data_center_delay_cancel"}
+            else decision.rule_id or decision.event_type
+        )
+        local_day = item.published_at_utc.astimezone(
+            ZoneInfo("America/Los_Angeles")
+        ).date().isoformat()
+        fact = f"rule:{family}:{local_day}"
+        from app.alerts.breaking_evidence import extract_event, fact_identity
+        evidence = extract_event(item)
+        if evidence and evidence.eligible:
+            scope = hashlib.sha256(repr(fact_identity(evidence)).encode("utf-8")).hexdigest()[:24]
+            fact += f"|{evidence.kind}|{scope}"
+    else:
+        fact = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", decision.new_fact_zh.lower())
+    if not fact:
+        fact = re.sub(
+            r"\b(update|updated|breaking|exclusive|report|reports|reported)\b",
+            " ",
+            item.normalized_title,
+            flags=re.IGNORECASE,
+        )
+        fact = " ".join(fact.split())
+    raw = f"{symbol}|{decision.event_type}|{fact[:300]}".encode("utf-8")
+    return "evt:" + hashlib.sha256(raw).hexdigest()[:24]
+
+
+def format_alert_message(
+    item: NewsItem,
+    decision: AlertDecision,
+    *,
+    observed_at: datetime,
+    display_timezone: str = "America/Los_Angeles",
+    editorial_output: dict | None = None,
+) -> str:
+    if editorial_output is not None:
+        from app.catchup.editorial import format_validated_notice
+        # Explicit editorial callers must satisfy the same market fact contract.
+        text = format_validated_notice(item, editorial_output, observed_at)
+        from app.alerts.breaking_evidence import queued_message_error
+        error = queued_message_error(item, decision, text)
+        if error:
+            raise ValueError(error)
+        return text
+    if decision.action in {"BREAKING", "MATERIAL_UPDATE"}:
+        from app.alerts.breaking_evidence import render_notice
+        return render_notice(item, decision)
+    raise ValueError("non_notification_decision_has_no_phone_message")
+
+
+class AlertWorker:
+    def __init__(
+        self,
+        *,
+        news_db_path: Path,
+        store: AlertStore,
+        decisions: DecisionService,
+        policy: NotificationPolicy | None = None,
+        alert_mode: str,
+        telegram_sender: TelegramSender | None = None,
+        telegram_chat_id: str | None = None,
+        telegram_thread_id: int | None = None,
+        display_timezone: str = "America/Los_Angeles",
+        novelty_gate: EventNoveltyGate | None = None,
+        clock=None,
+        market_daily_limit: int | None = None,
+        muted_tickers: Iterable[str] = (),
+        recap_guard_enabled: bool = False,
+        event_evidence_enabled: bool = False,
+    ) -> None:
+        self.news_db_path = Path(news_db_path)
+        self.store = store
+        self.decisions = decisions
+        self.policy = policy
+        self.alert_mode = alert_mode
+        self.telegram_sender = telegram_sender
+        self.telegram_chat_id = telegram_chat_id
+        self.telegram_thread_id = telegram_thread_id
+        self.display_timezone = display_timezone
+        self.novelty_gate = novelty_gate or EventNoveltyGate()
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
+        if market_daily_limit is not None and int(market_daily_limit) < 0:
+            raise ValueError("market_daily_limit must be non-negative or None")
+        self.market_daily_limit = (
+            None if market_daily_limit is None else int(market_daily_limit)
+        )
+        self.recovery_started_at = self.clock()
+        self.muted_tickers = normalize_tickers(muted_tickers)
+        self.recap_guard_enabled = recap_guard_enabled
+        self.event_evidence_enabled = event_evidence_enabled
+        self._scan_evidence: list[NewsItem] | None = None
+        self._rule_cache: dict[tuple[str, str], RuleAssessment] = {}
+        self._resolved_event_ids: dict[tuple[str, str], str] = {}
+        self._last_observation_count = -1
+
+    async def scan_once(self, *, limit: int | None = None, deliver_callback=None, max_ai_evaluations: int | None = None) -> dict[str, int | str]:
+        started = perf_counter()
+        session = safe_news_session(
+            self.clock(), timezone_name=self.display_timezone
+        )
+        items = (
+            list_all_news_items_for_alerts(self.news_db_path)
+            if limit is None
+            else list_news_items(self.news_db_path, limit=limit)
+        )
+        if not self.store.baseline_complete():
+            return {
+                "baseline": self.store.establish_baseline(
+                    list_all_news_items_for_alerts(self.news_db_path)
+                ),
+                "news_received": 0,
+                "candidates": 0,
+                "rule_critical": 0,
+                "suppressed_as_old_or_commentary": 0,
+                "would_send": 0,
+                "deduped": 0,
+                "processing_latency_ms": 0,
+                "evaluated": 0,
+                "queued": 0,
+                "session": session,
+            }
+        evaluated = 0
+        queued = 0
+        candidates = 0
+        rule_critical = 0
+        suppressed = 0
+        would_send = 0
+        deduped = 0
+        versions = self.store.article_versions()
+        if self.event_evidence_enabled:
+            self._scan_evidence = items
+        pending = [item for item in items if versions.get(item.id) != item.content_version()]
+        pending.sort(key=lambda item: (item.provider_metadata.get("mnr_collection_mode") not in {"startup_catchup","historical_backfill"}, item.source_updated_at_utc or item.published_at_utc,
+                                       item.persisted_at_utc or item.fetched_at_utc), reverse=True)
+        fast = {}
+        def priority_order():
+            deferred = []
+            from app.alerts.breaking_evidence import extract_event
+            for candidate in pending:
+                evidence = extract_event(candidate)
+                fast[candidate.id] = bool(evidence and evidence.eligible and self._assess_rules(candidate).is_critical)
+                if fast[candidate.id]:
+                    yield candidate
+                else:
+                    deferred.append(candidate)
+            yield from deferred
+        ai_evaluations = 0
+        for item in priority_order():
+            if (max_ai_evaluations is not None and ai_evaluations >= max_ai_evaluations
+                    and self.decisions.available and not fast.get(item.id, False)):
+                continue
+            outcome = await self.evaluate_item(item)
+            ai_evaluations += int(outcome.ai_evaluated)
+            outbox_id = self.persist_outcome(item, outcome)
+            outbox_status = (
+                self.store.outbox_status(outbox_id) if outbox_id is not None else None
+            )
+            if outbox_id is not None and deliver_callback is not None:
+                await deliver_callback()
+            evaluated += 1
+            candidates += int(outcome.rule.is_candidate)
+            rule_critical += int(outcome.rule.is_critical)
+            novelty_status = outcome.novelty.status if outcome.novelty else "not_applicable"
+            suppressed += int(novelty_status in {"stale", "commentary"})
+            deduped += int(novelty_status == "duplicate")
+            if outbox_id is not None:
+                would_send += 1
+            elif outcome.decision.action in {"BREAKING", "MATERIAL_UPDATE"}:
+                deduped += 1
+            queued += int(outbox_status == "pending" and self.alert_mode == "live")
+        observation_count = count_news_observations(self.news_db_path)
+        reviewed=await self._review_new_local_evidence(items) if self.event_evidence_enabled else 0
+        self._scan_evidence=None
+        if evaluated or observation_count != self._last_observation_count:
+            self.store.merge_observation_sources(
+                list_news_observation_sources(self.news_db_path)
+            )
+            self._last_observation_count = observation_count
+        return {
+            "baseline": 0,
+            "news_received": evaluated,
+            "candidates": candidates,
+            "rule_critical": rule_critical,
+            "suppressed_as_old_or_commentary": suppressed,
+            "would_send": would_send,
+            "deduped": deduped,
+            "processing_latency_ms": int(round((perf_counter() - started) * 1000)),
+            "evaluated": evaluated,
+            "queued": queued,
+            "pending_reviewed": reviewed,
+            "session": session,
+        }
+
+    async def process_item(self, item: NewsItem) -> str | None:
+        outcome = await self.evaluate_item(item)
+        return self.persist_outcome(item, outcome)
+
+    async def review_pending_once(self, *, article_ids: Iterable[str] | None = None,
+                                  limit: int = 20) -> list[tuple[NewsItem, PolicyOutcome]]:
+        """Bounded read-only re-evaluation, including unchanged source versions.
+
+        Callers may inspect or persist results explicitly in an isolated replay.
+        This entry never resets versions, enqueues messages or invokes a sender.
+        """
+        if not 1 <= limit <= 100:
+            raise ValueError('pending_review_limit_must_be_1_to_100')
+        if self.decisions.available:
+            raise ValueError('pending_review_requires_free_rule_mode')
+        selected = list(dict.fromkeys(article_ids)) if article_ids is not None else None
+        if selected is not None and len(selected)>100:
+            raise ValueError('pending_review_id_limit_is_100')
+        if selected == []:
+            return []
+        with self.store.connect() as conn:
+            where = ' AND article_id IN ('+','.join('?' for _ in selected)+')' if selected is not None else ''
+            rows = conn.execute("SELECT article_id FROM article_state WHERE decision_action='REVIEW_PENDING'"+where+
+                                ' ORDER BY evaluation_finished_at_utc,article_id LIMIT ?', [*(selected or []),limit]).fetchall()
+        ids = [row['article_id'] for row in rows]
+        items = list_news_items_by_ids(self.news_db_path, ids)
+        return [(item, await self.evaluate_item(item)) for item in items]
+
+    async def evaluate_item(self, item: NewsItem) -> PolicyOutcome:
+        ai_started = self.clock()
+        previous = self.store.previous_facts(item.related_symbols)
+        if self.policy is not None:
+            assessment = self._assess_rules(item)
+            novelty = None
+            if assessment.is_critical:
+                provisional = self.policy.rules.fallback_decision(
+                    item, assessment, ai_reason="novelty_precheck"
+                )
+                event_id = self._resolve_rule_event_id(item, assessment, provisional)
+                self._resolved_event_ids[(item.id, item.content_version())] = event_id
+                prior_story = self._prior_story_evidence(
+                    item=item,
+                    assessment=assessment,
+                    event_id=event_id,
+                )
+                novelty = self.novelty_gate.assess(
+                    item,
+                    is_rule_critical=True,
+                    prior_story=prior_story,
+                    observed_at=item.persisted_at_utc or item.fetched_at_utc or ai_started,
+                )
+                # "Previously disclosed" describes the plan; today's completion
+                # can be a new stage. Retain the original Story identity/dedup.
+                from app.alerts.breaking_evidence import extract_event, fact_identity
+                from app.alerts.novelty import NoveltyAssessment
+                fact = extract_event(item)
+                if fact and fact.eligible:
+                    previous_items = list_news_items_by_ids(
+                        self.news_db_path, [p.article_id for p in prior_story
+                            if p.article_id != item.id or not self.store.article_needs_evaluation(item)])
+                    previous_events = [f for old in previous_items if (f := extract_event(old)) and f.eligible]
+                    if any(fact_identity(fact) == fact_identity(old) for old in previous_events):
+                        novelty = NoveltyAssessment("duplicate", "same_source_bound_event_facts",
+                                                    novelty.material_fact_keys, ())
+                    elif fact.kind == "company_acquisition" and any(
+                        old.kind == fact.kind and old.actors == fact.actors and old.stage != fact.stage
+                        for old in previous_events
+                    ) and novelty.status not in {"stale", "too_old"}:
+                        stage_key = "status:acquisition_" + fact.stage
+                        novelty = NoveltyAssessment("material_update", "source_bound_acquisition_stage_changed",
+                            tuple(dict.fromkeys([*novelty.material_fact_keys, stage_key])), (stage_key,))
+                    elif novelty.status in {"commentary", "duplicate"} and fact.stage == "completed":
+                        stage_key = "status:offering_completed"
+                        prior_completed = any(stage_key in p.material_fact_keys for p in prior_story) or any(
+                            old.kind == fact.kind and old.stage == "completed" for old in previous_events)
+                        if not prior_completed:
+                            novelty = NoveltyAssessment(
+                                "material_update" if prior_story else "new_fact",
+                                "source_bound_completion_is_new_stage",
+                                tuple(dict.fromkeys([*novelty.material_fact_keys, stage_key])),
+                                (stage_key,),
+                            )
+                later_reason = self._known_later_stage(item) if fact and fact.eligible and not self.event_evidence_enabled else None
+                if later_reason:
+                    novelty = NoveltyAssessment("duplicate" if later_reason == "superseded_by_later_known_stage" else "review_pending", later_reason,
+                                                novelty.material_fact_keys, ())
+                elif (fact and fact.eligible and fact.kind == "service_outage"
+                      and item.published_at_utc < self.recovery_started_at):
+                    novelty = NoveltyAssessment("review_pending", "recovered_outage_current_status_unknown",
+                                                novelty.material_fact_keys, ())
+                if self.event_evidence_enabled:
+                    from app.alerts.novelty import compare_evidence
+                    state = compare_evidence(item,self._local_evidence(item),context=self.policy.rules.watchlist.symbol_details,
+                                             now=self.clock(),notified_ids={p.article_id for p in prior_story})
+                    if state is not None:
+                        # Existing commentary suppression stays unless there is a
+                        # concrete new stage/terms or known contradiction.
+                        if state.status!='new_fact' or novelty.status not in {'commentary','duplicate','stale'}:
+                            novelty=state
+                        else:
+                            novelty=replace(novelty,evidence_state=state.evidence_state)
+            outcome = await self.policy.evaluate(
+                item,
+                previous_facts=previous,
+                assessment=assessment,
+                novelty=novelty,
+            )
+        else:
+            decision = await self.decisions.evaluate(item, previous_facts=previous)
+            outcome = PolicyOutcome(
+                decision=decision,
+                rule=RuleAssessment(candidate_symbols=()),
+                ai_evaluated=self.decisions.available,
+            )
+        ai_finished = self.clock()
+        decision = outcome.decision
+        if self.recap_guard_enabled:
+            try:
+                from app.alerts.discovery import apply_recap_guard
+                decision = apply_recap_guard(item, decision, enabled=True)
+            except Exception:
+                pass
+        return PolicyOutcome(
+            decision=decision,
+            rule=outcome.rule,
+            ai_evaluated=outcome.ai_evaluated,
+            novelty=outcome.novelty,
+            evaluation_started_at=ai_started,
+            evaluation_finished_at=ai_finished,
+        )
+
+    def persist_outcome(self, item: NewsItem, outcome: PolicyOutcome) -> str | None:
+        from app.alerts.breaking_evidence import review_breaking
+        context = self.policy.rules.watchlist.symbol_details if self.policy else self.decisions.symbol_context
+        decision, _ = review_breaking(item, outcome.decision, symbol_context=context)
+        evaluation_finished = outcome.evaluation_finished_at or self.clock()
+        evaluation_started = outcome.evaluation_started_at or evaluation_finished
+        event_id: str | None = None
+        message: str | None = None
+        if decision.action in {"BREAKING", "MATERIAL_UPDATE"}:
+            event_id = (
+                self.store.event_id_for_article(item.id)
+                if decision.action == "MATERIAL_UPDATE"
+                else None
+            ) or self._resolved_event_ids.get(
+                (item.id, item.content_version())
+            ) or build_event_id(item, decision)
+            message = format_alert_message(
+                item,
+                decision,
+                observed_at=item.fetched_at_utc,
+                display_timezone=self.display_timezone,
+            )
+        elif outcome.rule.is_critical and outcome.novelty is not None and self.policy is not None:
+            # Even suppressed reprints/commentary belong to a deterministic
+            # story. Persist that relation so later articles compare against
+            # every observed fact, not only facts that generated an outbox row.
+            provisional = self.policy.rules.fallback_decision(
+                item, outcome.rule, ai_reason="novelty_observation"
+            )
+            event_id = self._resolved_event_ids.get(
+                (item.id, item.content_version())
+            ) or build_event_id(item, provisional)
+        can_send = (
+            self.store.market_effective_mode(self.alert_mode) == "live"
+            and self.telegram_sender is not None
+        )
+        return self.store.record_decision(
+            item=item,
+            decision=decision,
+            event_id=event_id,
+            message_text=message,
+            destination=destination_key(self.telegram_chat_id),
+            enqueue=can_send,
+            ai_started_at=evaluation_started if outcome.ai_evaluated else None,
+            ai_finished_at=evaluation_finished if outcome.ai_evaluated else None,
+            evaluation_started_at=evaluation_started,
+            evaluation_finished_at=evaluation_finished,
+            novelty=outcome.novelty,
+            muted_tickers=self.muted_tickers,
+        )
+
+    def _prior_story_evidence(
+        self,
+        *,
+        item: NewsItem,
+        assessment: RuleAssessment,
+        event_id: str,
+    ) -> list[PriorStoryEvidence]:
+        # Seeing or grouping an article is not evidence that its facts were
+        # notified. Only the original outbox reservation/receipt owns dedup.
+        return list(self.store.novelty_context(event_id))
+
+    def _resolve_rule_event_id(
+        self,
+        item: NewsItem,
+        assessment: RuleAssessment,
+        decision: AlertDecision,
+    ) -> str:
+        """Reuse a processed Story across PT/ET midnight without a session gate."""
+        existing = self.store.event_id_for_article(item.id)
+        if existing:
+            return existing
+        default = build_event_id(item, decision)
+        if assessment.matched_rule is None or assessment.primary_symbol is None:
+            return default
+        symbol = str(assessment.primary_symbol)
+        family = story_family(assessment.matched_rule.rule_id)
+        since = item.published_at_utc - timedelta(hours=48)
+        observed = list_news_items(self.news_db_path, symbol=symbol, since=since, limit=200)
+        validated = list_news_items_by_ids(self.news_db_path, self.store.story_article_ids_for_symbol(symbol, limit=None))
+        candidates = {candidate.id: candidate for candidate in [*observed, *validated]}
+        for candidate in sorted(candidates.values(), key=lambda value: value.published_at_utc, reverse=True):
+            if candidate.id == item.id:
+                continue
+            if candidate.published_at_utc > self.clock():
+                continue
+            candidate_event_id = self.store.event_id_for_article(candidate.id)
+            if not candidate_event_id:
+                continue
+            prior_assessment = self._assess_rules(candidate)
+            if (
+                not prior_assessment.is_critical
+                or prior_assessment.primary_symbol != symbol
+                or prior_assessment.matched_rule is None
+                or story_family(prior_assessment.matched_rule.rule_id) != family
+            ):
+                continue
+            from app.alerts.novelty import same_event, available_at
+            context=self.policy.rules.watchlist.symbol_details if self.policy else {}
+            if self.event_evidence_enabled and available_at(candidate)>self.clock():
+                continue
+            if (same_event(item,candidate,context) if self.event_evidence_enabled else
+                    _same_rule_story(item, candidate, symbol_context=context)):
+                return candidate_event_id
+        return default
+
+    def _local_evidence(self, item: NewsItem) -> list[NewsItem]:
+        from app.alerts.novelty import available_at
+        pool=self._scan_evidence if self._scan_evidence is not None else list_all_news_items_for_alerts(self.news_db_path,read_only=True)
+        assessment=self._assess_rules(item)
+        symbols=set(assessment.candidate_symbols)
+        context=self.policy.rules.watchlist.symbol_details if self.policy else {}
+        names=[]
+        for symbol in symbols:
+            detail=context.get(symbol,{})
+            aliases=detail.get('aliases',[])
+            if isinstance(aliases,str): aliases=[aliases]
+            names.extend(str(v) for v in [symbol,detail.get('company'),*aliases] if v)
+        return [other for other in pool if other.id!=item.id and available_at(other)<=self.clock()
+                and (symbols.intersection(other.related_symbols) or any(
+                    re.search(r'(?<!\w)'+re.escape(name)+r'(?!\w)',other.title+' '+(other.raw_text or ''),re.I) for name in names))]
+
+    async def _review_new_local_evidence(self, items: list[NewsItem]) -> int:
+        """After new work, recheck at most three material candidates per scan."""
+        if self.decisions.available or self.policy is None:
+            return 0
+        from app.alerts.breaking_evidence import extract_event
+        count=0
+        ids=self.store.pending_review_ids(limit=100)
+        for item in list_news_items_by_ids(self.news_db_path,ids):
+            assessment=self._assess_rules(item)
+            if not assessment.is_critical:
+                continue
+            related=[other for other in self._local_evidence(item) if
+                     (fact:=extract_event(other)) and fact.eligible and
+                     _same_rule_story(item,other,symbol_context=self.policy.rules.watchlist.symbol_details)]
+            fact=extract_event(item)
+            # A parser fix can complete an old material candidate once. Later
+            # reviews need a different acquired source/version fingerprint.
+            if not related and not (fact and fact.eligible):
+                continue
+            fingerprint=hashlib.sha256(json.dumps(sorted((other.id,other.content_version()) for other in related),sort_keys=True).encode()).hexdigest()
+            if not self.store.claim_pending_review(item,fingerprint):
+                continue
+            try:
+                outcome=await self.evaluate_item(item)
+                self.persist_outcome(item,outcome)
+                self.store.finish_pending_review(item,fingerprint,result=outcome.decision.action,
+                    reason=outcome.decision.reason_if_not_pushed or (outcome.novelty.reason if outcome.novelty else 'source_bound_material_event'))
+            except Exception:
+                self.store.finish_pending_review(item,fingerprint,result='waiting_for_new_evidence',reason='local_review_failed_no_automatic_repeat')
+                raise
+            count+=1
+            if count>=3:
+                break
+        return count
+
+    def _known_later_stage(self, item: NewsItem) -> str | None:
+        from app.alerts.breaking_evidence import extract_event
+        fact = extract_event(item)
+        if not fact or not fact.eligible or self.policy is None:
+            return None
+        assessment = self._assess_rules(item)
+        if assessment.primary_symbol is None:
+            return None
+        symbol = str(assessment.primary_symbol)
+        known = self.store.story_article_ids_for_symbol(symbol, limit=None)
+        candidates = list_news_items_by_ids(self.news_db_path, known)
+        candidates.extend(list_all_news_items_for_alerts(self.news_db_path, read_only=True))
+        context = self.policy.rules.watchlist.symbol_details
+        for candidate in candidates:
+            candidate_time=candidate.source_updated_at_utc or candidate.published_at_utc
+            item_time=item.source_updated_at_utc or item.published_at_utc
+            if candidate.id == item.id or candidate_time > self.clock():
+                continue
+            other = extract_event(candidate)
+            if fact.kind == 'issuer_offering' and other and other.eligible and other.kind == fact.kind:
+                from app.alerts.breaking_evidence import actor_symbols, money_zh
+                same_url = bool(item.url and item.url==candidate.url)
+                same_terms = (bool(fact.money) and tuple(map(money_zh,fact.money))==tuple(map(money_zh,other.money))
+                              and actor_symbols(fact,context)==actor_symbols(other,context)
+                              and ('债券' in fact.headline)==('债券' in other.headline))
+                if not (same_url or same_terms) or candidate_time<=item_time:
+                    continue
+                rank = {'announced_planned':0,'launched':1,'priced':2,'completed':3}
+                if fact.stage in rank and other.stage in rank:
+                    if rank[other.stage] > rank[fact.stage]:
+                        return 'superseded_by_later_known_stage'
+                    # A later recap of a plan cannot demote an existing completion.
+                    continue
+            if (fact.kind == 'company_acquisition' and other and other.eligible
+                    and other.kind == fact.kind and _same_rule_story(item,candidate,symbol_context=context)):
+                rank = {'reported_talks':0,'reported_agreement':1,'definitive_agreement':2,'approved':3,'completed':4}
+                if fact.stage in rank and other.stage in rank and rank[other.stage] > rank[fact.stage]:
+                    return 'superseded_by_later_known_stage'
+                if other.stage in rank and fact.stage in rank:
+                    continue
+            if candidate_time <= item_time:
+                continue
+            if (fact.kind == "service_outage" and other and other.eligible
+                    and other.kind == "service_recovery" and other.actors == fact.actors):
+                return "same_operator_recovery_scope_requires_review"
+            if (other and other.eligible and other.stage != fact.stage
+                    and _same_rule_story(item, candidate, symbol_context=context)):
+                return "superseded_by_later_known_stage"
+        return None
+
+    def _assess_rules(self, item: NewsItem) -> RuleAssessment:
+        if self.policy is None:
+            return RuleAssessment(candidate_symbols=())
+        key = (item.id, item.content_version())
+        cached = self._rule_cache.get(key)
+        if cached is not None:
+            return cached
+        assessment = self.policy.rules.assess(item)
+        self._rule_cache[key] = assessment
+        return assessment
+
+    async def deliver_digest_once(self, *, enabled: bool, timezone_name: str) -> dict:
+        if not enabled or self.alert_mode != "live" or self.telegram_sender is None:
+            return {"status": "disabled"}
+        item, reason = self.store._claim_digest(
+            timezone_name=timezone_name, destination=destination_key(self.telegram_chat_id),
+            muted_tickers=self.muted_tickers,
+        )
+        if item is None:
+            return {"status": "empty" if reason == "empty" else "blocked", "reason": reason}
+        # Recheck immediately before invoking the existing sender.
+        if self.store.market_kill_switch_active():
+            reason = "kill_switch"
+        elif self.store.market_canary_status()["mode"]:
+            reason = "digest_requires_continuous"
+        else:
+            with self.store.connect() as conn:
+                metadata = self.store._digest_metadata(item.decision_json)
+                if self.store._meta_value(conn, "disabled_destination:" + item.destination_key) is not None:
+                    reason = "disabled_destination"
+                elif set(normalize_tickers(metadata["primary_symbols"])) & (
+                    self.store._muted_tickers_from_conn(conn) | set(self.muted_tickers)
+                ):
+                    reason = "muted_ticker"
+                else:
+                    reason = ("digest_source_already_alerted" if
+                        set(metadata["source_ids"]) & self.store._digest_excluded_ids(conn, major_only=True) else "")
+        if reason:
+            self.store.resolve_blocked_market_attempt(item, reason)
+            return {"status": "blocked", "reason": reason, "outbox_id": item.id}
+        try:
+            result = await self.telegram_sender.send_text(
+                item.message_text, message_thread_id=self.telegram_thread_id, reply_to_message_id=None,
+            )
+        except Exception as exc:
+            from app.alerts.telegram import SendResult, DeliveryStatus
+            result = SendResult(DeliveryStatus.DELIVERY_UNKNOWN, error=type(exc).__name__)
+        self.store.complete_delivery(item, result)
+        return {"status": result.status.value, "outbox_id": item.id, "receipts": len(result.receipts)}
+
+    async def deliver_due_once(self) -> dict[str, Any]:
+        if self.alert_mode != "live" or self.telegram_sender is None:
+            return {"status": "disabled"}
+        if self.store.market_kill_switch_active():
+            return {
+                "status": "blocked",
+                "reason": "kill_switch",
+                "effective_mode": "shadow",
+            }
+        if self.store.market_effective_mode(self.alert_mode) != "live":
+            return {"status": "blocked", "reason": "canary_spent", "effective_mode": "shadow"}
+        item = self.store.claim_due()
+        if item is None:
+            return {"status": "empty"}
+        text = item.message_text
+        error = self._delivery_evidence_error(item)
+        if error:
+            self.store.resolve_blocked_market_attempt(item, "breaking_evidence:" + error)
+            return {"status": "blocked", "reason": "breaking_evidence:" + error, "outbox_id": item.id}
+        if item.operation == "send" and item.status_before_claim == "delivery_unknown":
+            text = f"【投递确认丢失后的补发 · {item.event_id[-8:]}】\n\n{text}"
+        if item.operation == "edit":
+            if item.target_message_id is None:
+                self.store.resolve_blocked_market_attempt(item, "invalid_edit_target")
+                return {"status": "invalid_edit_target", "outbox_id": item.id}
+        if len(split_telegram_text(text)) != 1:
+            self.store.resolve_blocked_market_attempt(item, "market_text_requires_multiple_messages")
+            return {"status": "blocked", "reason": "market_text_requires_multiple_messages", "outbox_id": item.id}
+        gate = self.store.authorize_market_attempt(
+            item,
+            configured_mode=self.alert_mode,
+            daily_limit=self.market_daily_limit,
+            muted_tickers=self.muted_tickers,
+        )
+        if not gate.allowed:
+            self.store.resolve_blocked_market_attempt(item, gate.reason or "blocked")
+            return {
+                "status": "blocked",
+                "reason": gate.reason,
+                "outbox_id": item.id,
+                "effective_mode": gate.effective_mode,
+                "daily_attempts": gate.daily_attempts,
+            }
+        if item.operation == "edit":
+            result = await self.telegram_sender.edit_text(item.target_message_id, text)
+        else:
+            result = await self.telegram_sender.send_text(
+                text,
+                message_thread_id=self.telegram_thread_id,
+                reply_to_message_id=item.reply_to_message_id,
+            )
+        self.store.complete_delivery(item, result)
+        return {
+            "status": result.status.value,
+            "outbox_id": item.id,
+            "operation": item.operation,
+            "receipts": len(result.receipts),
+            "effective_mode": gate.effective_mode,
+            "daily_attempts": gate.daily_attempts,
+        }
+
+    def _delivery_evidence_error(self, queued: OutboxItem) -> str | None:
+        """Rebind even old pending/edit text to the exact recorded article version."""
+        if not queued.event_id.startswith("evt:"):
+            return "non_market_event_on_market_exit"
+        try:
+            from app.alerts.breaking_evidence import review_breaking, queued_message_error
+            decision = AlertDecision.model_validate_json(queued.decision_json or "{}")
+            if len(decision.evidence_ids) != 1:
+                return "single_source_binding_required"
+            articles = list_news_items_by_ids(self.news_db_path, decision.evidence_ids)
+            if len(articles) != 1:
+                return "source_unavailable"
+            source = articles[0]
+            with self.store.connect() as conn:
+                recorded = conn.execute("SELECT content_version FROM article_state WHERE article_id=?", (source.id,)).fetchone()
+            if recorded is None or recorded["content_version"] != source.content_version():
+                return "source_version_changed_or_unrecorded"
+            context = self.policy.rules.watchlist.symbol_details if self.policy else self.decisions.symbol_context
+            checked, fact = review_breaking(source, decision, symbol_context=context)
+            if checked.action not in {"BREAKING", "MATERIAL_UPDATE"}:
+                return checked.reason_if_not_pushed or "source_contract_failed"
+            later_reason = self._known_later_stage(source)
+            if later_reason:
+                return later_reason
+            if fact and fact.kind == "service_outage" and source.published_at_utc < self.recovery_started_at:
+                return "recovered_outage_current_status_unknown"
+            return queued_message_error(source, checked, queued.message_text)
+        except Exception:
+            return "source_or_decision_binding_unavailable"
+
+    async def enrich_rule_fallbacks_once(self, *, limit: int = 20) -> dict[str, int | str]:
+        if not self.decisions.available:
+            return {"status": "ai_disabled", "checked": 0, "queued_edits": 0}
+        pending = self.store.fallback_events_pending_ai(limit=limit)
+        if not pending:
+            return {"status": "empty", "checked": 0, "queued_edits": 0}
+        article_ids = [str(row["primary_article_id"]) for row in pending]
+        articles = {
+            item.id: item for item in list_news_items_by_ids(self.news_db_path, article_ids)
+        }
+        checked = 0
+        queued = 0
+        for row in pending:
+            event_id = str(row["event_id"])
+            expected_revision = int(row["material_revision"])
+            item = articles.get(str(row["primary_article_id"]))
+            if item is None:
+                self.store.mark_ai_update_checked(event_id, "failed", expected_revision=expected_revision)
+                continue
+            assessment = self._assess_rules(item) if self.policy else None
+            ai_item = item.model_copy(update={"related_symbols": list(dict.fromkeys([
+                *item.related_symbols, *(assessment.candidate_symbols if assessment else ())]))})
+            ai_result = await self.decisions.evaluate_with_status(
+                ai_item,
+                previous_facts=self.store.previous_facts(item.related_symbols),
+            )
+            decision = ai_result.decision
+            current = list_news_items_by_ids(self.news_db_path, [item.id])
+            if not current or current[0].content_version() != item.content_version():
+                continue
+            from app.alerts.breaking_evidence import review_breaking
+            context = self.policy.rules.watchlist.symbol_details if self.policy else self.decisions.symbol_context
+            decision, _ = review_breaking(item, decision, symbol_context=context)
+            checked += int(ai_result.attempted)
+            if not ai_result.attempted or decision.action == "REVIEW_PENDING":
+                # Keep the fallback pending so a restored provider can enrich
+                # it later; an unavailable/broken AI result is not evidence
+                # that there is no material increment.
+                continue
+            if (
+                decision.action not in {"BREAKING", "MATERIAL_UPDATE"}
+                or not decision.material_change_from_previous
+            ):
+                self.store.mark_ai_update_checked(event_id, "no_material_change", expected_revision=expected_revision)
+                continue
+            message = format_alert_message(
+                item,
+                decision,
+                observed_at=item.persisted_at_utc or item.fetched_at_utc,
+                display_timezone=self.display_timezone,
+            )
+            outbox_id = self.store.queue_ai_enrichment_edit(
+                item=item,
+                decision=decision,
+                event_id=event_id,
+                message_text=message,
+                destination=destination_key(self.telegram_chat_id),
+                enqueue=(
+                    self.store.market_effective_mode(self.alert_mode) == "live"
+                    and self.telegram_sender is not None
+                ),
+                muted_tickers=self.muted_tickers,
+                expected_revision=expected_revision,
+            )
+            queued += int(outbox_id is not None)
+        return {"status": "ok", "checked": checked, "queued_edits": queued}

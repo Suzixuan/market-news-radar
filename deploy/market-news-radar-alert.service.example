@@ -1,0 +1,22 @@
+[Unit]
+Description=Market News Radar Telegram-first headless worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=CHANGE_ME
+WorkingDirectory=/opt/market-news-radar/backend
+EnvironmentFile=/opt/market-news-radar/backend/.env
+ExecStart=/opt/market-news-radar/backend/.venv/bin/python -m app.alerts.cli run
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+
+# Example only. Do not install/enable until provider, AI budget, numeric chat ID,
+# and the separate live-send gate have been reviewed and explicitly approved.
+

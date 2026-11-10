@@ -1,0 +1,10 @@
+# Phase 0 后端运行时依赖（Windows / Python 3.13）
+# 精确可复现清单见 requirements.lock.txt（由 pip freeze 生成）
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30,<1.0
+pydantic>=2.7,<3.0
+pydantic-settings>=2.3,<3.0
+PyYAML>=6.0,<7.0
+httpx>=0.27,<1.0
+# Windows 的 zoneinfo 不自带 IANA 数据；通知展示需正确处理 PT 冬/夏令时。
+tzdata>=2025.2,<2027.0

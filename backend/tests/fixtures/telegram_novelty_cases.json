@@ -1,0 +1,53 @@
+{
+  "cases": [
+    {
+      "id": "be-commentary",
+      "symbol": "BE",
+      "title": "Bloom Energy's Single Largest Fuel Cell Deployment Is In Trouble",
+      "summary": "Bloom Energy built its entire bull case on a backlog anchored by one massive data center project, and now a pipeline delay outside its control is forcing investors to ask whether 2027 and 2028 revenue targets were ever as solid as the pitch sounded.",
+      "expected": "commentary"
+    },
+    {
+      "id": "lrcx-retrospective",
+      "symbol": "LRCX",
+      "title": "Lam Research (LRCX) Following Higher 2026 Outlook And Packaging Growth Is It Still Undervalued",
+      "summary": "Lam Research (LRCX) drew fresh attention after management lifted its 2026 wafer fab equipment outlook to the low US$150b range, while also flagging a sharp expected rise in advanced packaging revenue.",
+      "expected": "commentary"
+    },
+    {
+      "id": "orcl-stock-reaction",
+      "symbol": "ORCL",
+      "title": "Oracle's Stock Falls 3.5% on Data Center Delay Concerns",
+      "summary": "ORCL's shares lost 3.5% after a force majeure notice raised concerns over delays, power challenges and costs tied to its massive AI data center project.",
+      "expected": "commentary"
+    },
+    {
+      "id": "orcl-sensational-commentary",
+      "symbol": "ORCL",
+      "title": "Oracle's Collapse-$200 Billion In Data Center Shut Downs",
+      "summary": "Oracle's Project Jupiter is just one casualty in a growing wave of blocked and delayed data center construction, and the warning signs point far beyond one struggling company.",
+      "expected": "commentary"
+    },
+    {
+      "id": "vst-monthly-recap",
+      "symbol": "VST",
+      "title": "Vistra Struck a 20-Year Power Deal with New Era - Here's What Else Happened This Month",
+      "summary": "Vistra has had a busy stretch this month pricing a debt offering and signing a long-term power supply agreement with a data center developer.",
+      "expected": "commentary"
+    },
+    {
+      "id": "orcl-force-majeure",
+      "symbol": "ORCL",
+      "title": "Wall Street Lunch: Oracle Draws Line On AI Data Center Delays",
+      "summary": "Oracle (ORCL) has sent a force majeure notice to the developer of a massive datacenter project in New Mexico to protect itself from potential payments if the facility is delayed.",
+      "expected": "new_fact"
+    },
+    {
+      "id": "analysis-new-filing",
+      "symbol": "ORCL",
+      "title": "What Oracle's Project Jupiter Update Means",
+      "summary": "In a new SEC filing today, Oracle disclosed that Project Jupiter was cancelled rather than delayed.",
+      "expected": "new_fact"
+    }
+  ]
+}

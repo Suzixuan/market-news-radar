@@ -1,0 +1,52 @@
+Base HEAD: 84562899f83627f12943eaf1b85b0f1e8b8e7704
+Not a commit export. Includes current dirty source.
+ M HANDOFF.md
+ M PROJECT_PROGRESS.md
+ M README.md
+ M backend/.env.example
+ M backend/app/api/translate.py
+ M backend/app/core/config.py
+ M backend/app/db/database.py
+ M backend/app/main.py
+ M backend/app/models/news.py
+ M backend/app/services/ticker_news_relevance.py
+ M backend/app/services/watchlist_sync.py
+ M backend/requirements.lock.txt
+ M backend/requirements.txt
+ M backend/tests/test_config.py
+ M backend/tests/test_database.py
+ M backend/tests/test_health.py
+ M backend/tests/test_m5_real_provider_closure.py
+ M backend/tests/test_m7_information_architecture.py
+ M backend/tests/test_m8_1_watchlist_sync.py
+ M backend/tests/test_phase_b_news_coverage.py
+?? D_TASK_MNR_JEV_EDITORIAL_V3_R1.md
+?? EDITORIAL_REFACTOR.md
+?? MARKET_NEWS_RADAR_JEV_EDITORIAL_REFACTOR_V3.md
+?? NEW_COMPUTER_HANDOFF.md
+?? PROGRESS_SUMMARY_2026-09-24.md
+?? backend/app/alerts/
+?? backend/app/api/editorial.py
+?? backend/app/services/editorial.py
+?? backend/app/services/editorial_jev.py
+?? backend/app/services/editorial_translation.py
+?? backend/tests/fixtures/telegram_novelty_cases.json
+?? backend/tests/fixtures/telegram_replay.json
+?? backend/tests/test_alert_24x7.py
+?? backend/tests/test_alert_cli.py
+?? backend/tests/test_alert_decision.py
+?? backend/tests/test_alert_shadow_regressions.py
+?? backend/tests/test_alert_store_worker.py
+?? backend/tests/test_alert_tg4.py
+?? backend/tests/test_editorial_jev.py
+?? backend/tests/test_editorial_r1.py
+?? backend/tests/test_editorial_translation.py
+?? backend/tests/test_telegram_sender.py
+?? deploy/
+?? frontend/preview/
+?? scripts/editorial-card.test.cjs
+?? scripts/editorial-refresh.test.cjs
+?? scripts/evaluate-editorial-jev.py
+?? scripts/preview-editorial.py
+?? scripts/run-alerts.ps1
+?? scripts/run-telegram-shadow-window.ps1

@@ -1,0 +1,73 @@
+# Market News Radar V1 — 项目进度
+
+## 2026-11-10 恢复进度（当前权威状态）
+
+| 项目 | 状态 |
+|---|---|
+| 工程位置 | D:\MarketNewsRadar\source；OneDrive之外 |
+| 最新基线 | 新闻.23＋guard.3，172个保留资源哈希全部匹配 |
+| U盘骨架 | 校验通过，只补缺失文件，保留较新运行资源 |
+| 最新专项 | 10补丁/8文件已恢复；候选未部署，默认关闭 |
+| 运行与测试依赖 | 独立环境重建完成；7组116项通过，pip check通过；0实际新闻/Telegram调用 |
+| 最新数据库/凭据/Git历史 | 尚未找回，不能用旧账本恢复真实发送 |
+| 生产切换 | 未执行；不得据恢复源码宣称上线或手机通知通过 |
+
+完整证据和下一步见HANDOFF.md及上级RECOVERY_STATUS.md。下方为9月底U盘备份历史，不代表当前运行状态。
+
+更新时间：2026-09-26
+用户最新指示：暂停继续开发，保留当前48h shadow运行；已整理 `NEW_COMPUTER_HANDOFF.md` 并准备完整当前代码快照供跨电脑继续。新机只离线恢复，不自动接管真实同步/发送；原机只读收口提醒保留。
+权威计划：`C:\Users\suzix\OneDrive\Desktop\投资\market-news-radar-project-plan-v1.md`  
+计划 SHA256：`440607BA69DE601046B5595B196F9914B8DF4E2BC171F7D6CCF15E7D0ABF1231`
+
+当前任务：`MNR-TELEGRAM-FIRST@R1` 的 TG4 真实反例修复已通过，新的48h shadow正在运行。已修 PLTR 合同主体、ETN 显式换算/等价金额重复更新、CRCL CFO 离任漏报及 CRWD 调查结束/ORCL 合同重申事实表达，并补解释性旧闻与回归。完整 backend `467 passed`，原448无回退；10条冻结真实样本顺序回放通过。8035 原 cloud 同步恢复；09-26 15:47 PT 启动限定48h的单一 DB-only worker，预计09-28 15:47 PT结束。早期4轮消费12条（后续真实新增2），candidate4、would-send0，AI/send关闭，worker Provider calls0。24/7产品契约不变；本轮期限只用于观察，尚未通过完整持续验收，不放行live。当前证据与未覆盖项见 `HANDOFF.md` 和 `.run/tg4-repair-20260926/ACCEPTANCE.md`；上一中断运行保留于 `.run/tg4-long-20260925/CLOSEOUT.md`。
+
+总体：15/18 个阶段已完成；Phase C R2代码与隔离UI候选通过PM独立验收，正式入口替换待用户视觉确认。原 Phase 6 移动端最终验收与 Phase 7 继续暂缓（阶段工作量不等，不伪造精确百分比）
+
+| 分组 | # | 任务名称 | 验收 | 任务进度 | 负责人 | 依赖/说明 |
+|---|---:|---|:---:|---|---|---|
+| 基础 | 0 | Phase 0：Windows 项目骨架 | ☑ | 🟢 已完成 | 同事 D | PM 已验收返修提交 `d5e5ff8`：backend 10 tests、pip check、frontend lint/build、`127.0.0.1` dev Connected/Disconnected、无跨源 warning、无自动生成 Agent 文件均通过；审核基线见 `HANDOFF.md` |
+| 数据与 API | 1 | Phase 1：Moomoo 实时行情 | ☑ | 🟢 已完成 | 同事 D | PM 已验收 `75f1ab6`：OpenD `moomoo/connected`、12/12 行情可用，带毫秒来源时间全部转换为 UTC；SDK 无可靠字段时 session 保持 `UNKNOWN` |
+| 产品能力 | 2 | Phase 2：异动检测 | ☑ | 🟢 已完成 | 同事 D | PM 复用既有 MoveDetector/SQLite/API/WS/UI 证据，并复跑完整 backend 46 tests、pip check、frontend npm ci/lint/build 与 mock health/12 quotes/WS smoke 全部通过 |
+| 数据与 API | 3 | Phase 3：Moomoo 新闻 | ☑ | 🟢 已完成；真实源受日期精度限制 | 同事 D | PM 已验收 `75f1ab6`：真实 Search News 仅返回 `M/D` 时零入库、零证据，并明确 `degraded/insufficient_publish_time_precision`；真实模式不混入 mock |
+| 数据与 API | 4 | Phase 4：华尔街见闻补充源 | ☑ | 🟢 已完成 | 同事 D | PM 复用返修 `36cc881` 已验收的固定 HTTPS `/live`、拒绝 3xx 与公开页 smoke 证据；本次关键词增量未影响 provider |
+| 产品能力 | 5 | Phase 5：催化判断与证据解释 | ☑ | 🟢 已完成 | 同事 D | PM 已验收 `7b92675`：`AFData/cpilot/acpi` 均不再误判，独立词 `FDA/CPI` 正例保留，构建器回归为 UNKNOWN |
+| 体验与发布 | 6 | Phase 6：Moving Now UI / 桌面日用化 | ☐ | 🟢 M4 网页端已完成；移动端验收暂缓 | 同事 D | PM 已验收 `1423a10`：production 一键 build/start/stop/doctor、关键页面、断连恢复、成对端口覆盖、碰撞/PID/半启动安全均通过；`doctor` 首次运行会创建空 `.run` 目录，记为非阻断项 |
+| 体验与发布 | 6.1 | M6：桌面长期运行与可观测性 | ☑ | 🟢 已完成 | 同事 D | PM 轻度验收 `f11f7b5`：30.01 分钟、180/180 样本、2/2 重启、节拍 9.98–10.00s、quick_check/清理通过；当前 backend 178 tests、pip check、frontend lint/build、节拍自测 12/12 均通过 |
+| 体验与发布 | 6.2 | V1 UI/UX 重构：交易终端信息层级与响应式布局 | ☑ | 🟢 已完成 | 同事 D | PM 轻度验收 `60cc8b9`：增量仅 `frontend/`；lint、TypeScript、production build 通过；1440×1080 首屏 10 个事件，390×844 无横向滚动且移动端独占底栏，桌面自选股 12 只首屏可见 |
+| 产品能力 | 6.3 | M7：V1 信息架构重构（QuoteState / Incident / CatalystEvent） | ☑ | 🟢 已完成 | 同事 D | PM 轻度验收 `b07fd0f` + `0a08f52`：192 tests、pip check、lint、TypeScript、production build、schema v5/integrity、旧 API 与新 API smoke、真实浏览器 `/events`/`/moves`/详情/自选股/系统状态均通过；事件影响快照与实时行情分离；基线见 `HANDOFF.md` |
+| 体验与发布 | 6.4 | M8：桌面 News Workspace（真实数据优先） | ☑ | 🟢 已完成 | PM | 2026-09-12 PM 用本机凭证完成真实 cloud 浏览器验收：页面 12/12 Finnhub 行情、92 条真实新闻，NVDA 82 条；Alpaca/Finnhub 双源可见且无 mock 回退。周末行情按周五收盘来源时间诚实显示 stale/数据部分受限 |
+| 数据与 API | 6.5 | M8.1：无 OpenD Provider 迁移（Alpaca/Finnhub） | ☑ | 🟢 已完成 | PM | `eb689ca` 代码门禁与 39/39 stub smoke 保持有效；2026-09-12 真实 cloud smoke 补齐权限、字段、延迟、限流与 NVDA 覆盖：12/12 行情、NVDA Alpaca 2 + Finnhub 80、无 429/cooldown，密钥仅在 ignored `backend/.env` |
+| 数据与 API | 6.6 | 返修 Phase A：新闻覆盖审计 | ☑ | 🟢 已完成 | PM | `NEWS_COVERAGE_AUDIT.md`：Finnhub 单查 INTC 24h 有 3 条，但 `NVDA,INTC/max80` 实测只请求 NVDA 并返回 80/0；另确认 symbol union 缺失与 UI global-top-200 计数口径错误；77 tests 通过 |
+| 数据与 API | 6.7 | 返修 Phase B：新闻同步公平性 | ☑ | 🟢 已完成 | PM | D 接线/回归 `85af402`、PM 边界修正 `d5a618c`；backend 285 tests、pip check、frontend ci/lint/TypeScript/build、真实五股 5/5 独立请求与页面 coverage 均通过；候选 `v0.9.1-candidate.1` 待用户视觉确认 |
+| 产品能力 | 6.7.1 | Phase B.5：新闻相关性与催化质量 | ☑ | 🟢 已完成 | PM | Raw News 保留；NVDA 真实 24h 从 67 条分类为重点5/关联13/宽泛18/无关31；Catalyst 默认流 11→6，标题/摘要同源并增加逐 ticker 关系；backend 293 tests、frontend lint/TypeScript/build、桌面与390px浏览器证据通过；候选 `v0.11.0-candidate.2` |
+| 体验与发布 | 6.8 | 返修 Phase C：四 Widget Desktop Workspace | ☑ | 🟢 代码/隔离候选已通过 | 同事 D | R2 cc94a46经PM独立复验：1920首屏16/10/5、1200详情可见、390无溢出；fixture与历史回放不冒充实时验收，正式替换待视觉确认；见HANDOFF |
+| 产品能力 | 6.9 | 返修 Phase D：Catalyst 展示核查 | ☐ | ⚪ 待执行 | 待定 | 依赖 Phase C；先区分数据库真实数量与 API/UI 过滤，不伪造 Catalyst |
+| 体验与发布 | 7 | Phase 7：PWA + Web Push | ☐ | ⚪ 待执行 | PM | 依赖 Phase 6；Samsung 手机收到测试 Push，点击直达事件页；同 ticker 冷却、同事件去重与证据升级均通过 |
+
+当前外包：旧 `MNR-JEV-EDITORIAL-V3@R1` D 包已被 PM + Luna 后续交付覆盖，不再派发。Telegram-first 由 PM 负责架构、集成和验收，Luna 已完成发送适配器初版切片。
+下一项：收口当前48h shadow的实际跨日/周一overnight、premarket、regular、afterhours覆盖，核查真实重大候选与日志缺口，不能把无流量写成通过。进程已支持即时日志、退出事件与自动到期，昨日未知早停根因未被证实。09-28 16:00 PT 一次性只读提醒 `tg4-48-shadow` 核对结果；不自动停止其他服务、不切live。真实AI、编辑R2、Phase D均未启动。
+外部状态：Alpaca/Finnhub 凭证已由用户保存在本机 ignored `backend/.env`，未进入 Git、日志或对话；真实权限与当前免费套餐调用通过，未观察到 429/cooldown。周末闭市只能验证上一交易日来源时间与 stale 诚实状态，不能冒充盘中实时性。
+当前写入者：PM；Luna 先前发送适配器已集成。修复后代码冻结哈希见本轮 launch-evidence；8035监听PID52752，shadow实际worker35016，launcher46540/venv44476，只能按记录身份核对。保持shadow/send false/AI false，不改运行中代码。临时保持系统唤醒请求生效并在结束释放，AC/DC配置未改；不能保证阻止显式睡眠/关机。正式首页、导航和部署均未改。
+
+## PM 计划审查结论
+
+- 采用路线：保留“本地轻量自研编排层”，先做 Phase 0；不把现成平台或 OpenBB 引入首阶段。
+- 适配：Benzinga Pro 和 TradingView 已覆盖实时新闻/异动/自选股提醒的一部分，但没有直接提供本计划要求的本地 Moomoo 驱动、证据绑定的直接/间接催化解释和自有中文 PWA 闭环。
+- 隐私与控制：本地方案可让自选股、证据链与可选模型配置留在用户机器；代价是 OpenD、第三方 provider 和 Web Push 的维护责任由项目承担。
+- 许可证与维护：OpenBB 提供 MIT 许可的可扩展 provider/FastAPI 基础，但引入其平台依赖与升级面，且不能替代 Moomoo OpenD 专用接入；后续只有出现第二个正式行情/新闻 provider 时再评估采用。
+- 迁移成本：Provider Protocol、统一模型和可选 AI 接口保留迁移口；Phase 0 不绑定 Moomoo SDK、WallstreetCN 或任何付费服务。
+
+参考：
+
+- [Moomoo Search News：30 秒最多 10 次](https://openapi.moomoo.com/moomoo-api-doc/en/quote/get-search-news.html)
+- [Moomoo 实时行情订阅与推送](https://openapi.moomoo.com/moomoo-api-doc/en/quote/sub.html)
+- [OpenBB Platform：Provider/Extension 与 FastAPI 基础](https://docs.openbb.co/platform/developer_guide)
+- [OpenBB MIT License](https://github.com/OpenBB-finance/OpenBB/blob/develop/LICENSE)
+- [Benzinga Pro Signals](https://www.benzinga.com/pro/feature/signals)
+- [TradingView Watchlist Alerts](https://www.tradingview.com/support/solutions/43000739708-watchlist-alerts-your-trading-edge/)
+
+## 状态更新规则
+
+- `☑` 仅在 PM 检查实际文件、命令输出与必要 UI 后填写；D 自报完成不等于验收。
+- 状态流转：`⚪ 待执行 → 🔵 进行中 → 🔵 PM 复审中 → 🟢 已完成`；复审失败为 `🔵 返修中`，等待权限或关键决策为 `🟠 受阻`。
+- 每次派单、返修、验收、合并或依赖变化，只更新本文件这一张当前表。

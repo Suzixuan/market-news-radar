@@ -1,0 +1,30 @@
+# 异动检测阈值（计划书 §8/§9）。Phase 2 起业务代码从这里读取阈值，绝不硬编码。
+
+version: 2
+
+# 当日涨跌幅阈值（百分比）
+daily_change_percent: 5.0
+
+# 同一 symbol + 同一方向在冷却窗口（分钟）内只生成一个 MoveEvent
+cooldown_minutes: 15
+
+# 日内快速异动阈值（百分比）
+intraday_windows:
+  - minutes: 1
+    percent: 1.5
+  - minutes: 5
+    percent: 2.5
+  - minutes: 15
+    percent: 4.0
+
+# 开盘 Gap 阈值（百分比）
+gap_percent: 3.0
+
+# 成交量异常：短时成交量 > 近期平均 × 该倍数。
+# 本里程碑没有可靠历史均量基准，volume spike 不启用、不伪造均量。
+volume_spike_multiplier: 2.0
+
+# V1.1 动态阈值预留（z-score / ATR / realized volatility）；V1 不启用
+dynamic_thresholds:
+  enabled: false
+  method: null
