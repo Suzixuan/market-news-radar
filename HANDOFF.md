@@ -1,5 +1,14 @@
 # Market News Radar — HANDOFF
 
+## 2026-11-11 专项候选已交付，真实新样本验收待授权
+
+- 代码仍在D:\MarketNewsRadar\source；只改既有事实提取、Novelty/worker/store及相应测试，不改render_notice/evidence_analysis/TelegramSender或独立Health Guard。新功能默认关闭，未部署。
+- 修复实际隔离复现：终止谈判未取代旧稿、媒体金额/票息冲突被当更新、不同到期结构误合并、证据遍历顺序改变结果、已知退款/较少细节转载重复、旧待核自动历史排队、转载耗尽复核预算、复核异常中止新处理。显式换股比例变更可保留；联合终止只记录party_a/b，不臆定买卖方。
+- 自动复核每轮最多3条、轮转100候选，本版本最多3次，指纹按结构事实/分支/已确认程度，原QUOTE/Story/outbox约束保留。撤掉会让慢候选永久饥饿的0.25秒截断，不承诺固定墙钟上限；新NewsItem优先完成，历史复核只写审计。
+- 数据恢复限度：4份完整历史观察（3ID），6段真实正文摘录含显式模拟transport；15历史场景及8留出另列。不是原30冻结数据完整恢复，不是最新生产库，也不是实时新闻。8留出可能用于更早开发，不能称真正陌生盲测。
+- 7组133定向验证，证据D:\MNR-Recovery-20261110\special-audit-continued\FINAL_TESTS.xml；真实程序前后全文与失败见EVENT_VALUE_PRODUCT_REVIEW_2026-11-11.md；JSON、来源指针、模拟API回执及本地计算时间在同恢复目录。
+- 尚缺实时影子、原件核查、真实API延迟及完整LRCX旧快照；EUR投标仍漏召回，AAOI2条有标签争议。来源额外请求/付费AI/实发均0，原C盘任务未改。恢复配置/最新数据基线未批准，不可开启发送；下一步一次统一申请有限Moomoo新闻与官方原件读取，失败计次，不改变生产。
+
 ## 2026-11-10 删除后的源码恢复交接（当前）
 
 - 恢复源为D:\MNR-Recovery-20261110\workspace-residue中guard.3的冻结runtime（172文件原manifest全匹配）和F盘TG4交接ZIP（校验一致）。最新源码在D:\MarketNewsRadar\source；USB原件未改。

@@ -141,3 +141,203 @@ def test_ordinary_analyst_target_is_not_a_company_offering(tmp_path):
     item=news('noise','Analysts raised the price target for Beacon to $300.',title='Beacon price target raised')
     assert asyncio.run(worker.process_item(item)) is None
     assert sender.calls==[]
+
+
+def test_termination_branch_supersedes_old_talks_before_outbox(tmp_path):
+    worker,store,sender,_=setup_worker(tmp_path)
+    worker.event_evidence_enabled=True;worker.clock=lambda:NOW+timedelta(hours=1)
+    talks=news('talks','AlphaCompute is in advanced talks to acquire Beacon.',official=False)
+    ended=news('ended','AlphaCompute terminated talks to acquire Beacon.',minute=2)
+    upsert_news_items(worker.news_db_path,[talks,ended])
+    assert extract_event(ended).stage=='terminated'
+    assert asyncio.run(worker.process_item(talks)) is None
+    assert assess(talks,[ended]).reason=='superseded_by_known_reversal'
+    assert sender.calls==[]
+
+
+def test_newer_media_cannot_replace_official_amount_with_conflicting_terms(tmp_path):
+    worker,store,_,_=setup_worker(tmp_path)
+    worker.event_evidence_enabled=True;worker.clock=lambda:NOW+timedelta(hours=1)
+    official=priced();upsert_news_items(worker.news_db_path,[official])
+    assert asyncio.run(worker.process_item(official))
+    media=news('media','Beacon priced $4 billion of five-tranche senior notes due 2030.',minute=2,official=False)
+    upsert_news_items(worker.news_db_path,[media])
+    checked=asyncio.run(worker.evaluate_item(media))
+    assert checked.decision.action=='REVIEW_PENDING'
+    assert checked.novelty.reason=='conflicting_event_terms'
+    assert worker.persist_outcome(media,checked) is None
+
+
+def test_distinct_maturity_structure_is_not_same_offering():
+    another=news('different','Beacon priced $3 billion of five-tranche senior notes due 2035.',minute=2)
+    assert not same_event(priced(),another,CONTEXT)
+
+
+def test_evidence_order_cannot_change_the_latest_state():
+    candidate=priced()
+    complete=news('complete','Beacon completed its $3 billion five-tranche notes offering.',minute=2)
+    conflicting=news('conflict','Beacon priced $4 billion of five-tranche senior notes due 2030.',minute=3)
+    a=assess(candidate,[complete,conflicting]);b=assess(candidate,[conflicting,complete])
+    assert a==b and a.status=='duplicate'
+    assert a.evidence_state['unresolved_conflicts']==['conflict']
+
+
+def test_less_detailed_reprint_is_not_a_material_update():
+    first=priced()
+    recap=news('recap','Beacon priced $3 billion of senior notes.',minute=2,official=False)
+    assert assess(recap,[first],[first.id]).status=='duplicate'
+
+
+def test_reopened_talks_are_not_suppressed_by_an_old_completion():
+    old=news('closed','AlphaCompute has completed acquisition of Beacon.',minute=0)
+    reopened=news('reopen','AlphaCompute is in advanced talks to acquire Beacon, reopening discussions after the earlier transaction was unwound.',minute=3,official=False)
+    assert extract_event(old) is not None
+    result=assess(reopened,[old],[old.id])
+    assert result.status=='material_update'
+    assert result.evidence_state['event_branch']=='reopened_talks'
+
+
+def test_automatic_review_does_not_enqueue_old_material_news(tmp_path):
+    from app.alerts.decision import AlertDecision
+    worker,store,sender,base=setup_worker(tmp_path)
+    worker.event_evidence_enabled=True;worker.clock=lambda:NOW+timedelta(days=12)
+    store.clock=worker.clock;store.establish_baseline([base])
+    old=priced();upsert_news_items(worker.news_db_path,[old])
+    store.record_decision(item=old,decision=AlertDecision(action='REVIEW_PENDING',evidence_ids=[old.id]),
+                          event_id=None,message_text=None,destination='fixture-local',enqueue=False,
+                          ai_started_at=None,ai_finished_at=None)
+    assert asyncio.run(worker.scan_once())['pending_reviewed']==1
+    with store.connect() as db:
+        assert db.execute('SELECT count(*) FROM outbox').fetchone()[0]==0
+        assert db.execute('SELECT result FROM pending_review_attempts').fetchone()[0]=='awaiting_explicit_history_review'
+    assert sender.calls==[]
+
+
+def test_reprints_do_not_use_all_review_attempts(tmp_path):
+    from app.alerts.decision import AlertDecision
+    worker,store,_,base=setup_worker(tmp_path)
+    worker.event_evidence_enabled=True;worker.clock=lambda:NOW+timedelta(hours=1)
+    store.clock=worker.clock;store.establish_baseline([base])
+    old=priced();upsert_news_items(worker.news_db_path,[old])
+    store.record_decision(item=old,decision=AlertDecision(action='REVIEW_PENDING',evidence_ids=[old.id]),
+                          event_id=None,message_text=None,destination='fixture-local',enqueue=False,
+                          ai_started_at=None,ai_finished_at=None)
+    for index in range(4):
+        reprint=old.model_copy(update={'id':'copy-'+str(index)})
+        upsert_news_items(worker.news_db_path,[reprint])
+        asyncio.run(worker._review_new_local_evidence([old,reprint]))
+    with store.connect() as db:
+        assert db.execute('SELECT count(*) FROM pending_review_attempts').fetchone()[0]==1
+
+
+def test_review_failure_is_recorded_and_does_not_abort_next_new_scan(tmp_path,monkeypatch):
+    from app.alerts.decision import AlertDecision
+    worker,store,_,base=setup_worker(tmp_path)
+    worker.event_evidence_enabled=True;worker.clock=lambda:NOW+timedelta(hours=1)
+    store.establish_baseline([base]);old=priced();upsert_news_items(worker.news_db_path,[old])
+    store.record_decision(item=old,decision=AlertDecision(action='REVIEW_PENDING',evidence_ids=[old.id]),
+                          event_id=None,message_text=None,destination='fixture-local',enqueue=False,
+                          ai_started_at=None,ai_finished_at=None)
+    async def unavailable(_):raise ValueError('isolated review failure')
+    monkeypatch.setattr(worker,'evaluate_item',unavailable)
+    assert asyncio.run(worker._review_new_local_evidence([old]))==1
+    with store.connect() as db:
+        assert db.execute('SELECT result FROM pending_review_attempts').fetchone()[0]=='waiting_for_new_evidence'
+
+
+def test_joint_termination_preserves_party_uncertainty_and_obsoletes_old_talks(tmp_path):
+    worker,store,sender,_=setup_worker(tmp_path)
+    worker.event_evidence_enabled=True;worker.clock=lambda:NOW+timedelta(hours=1)
+    talks=news('talks','AlphaCompute is in advanced talks to acquire Beacon.',official=False)
+    end=news('end','AlphaCompute and Beacon agreed to terminate their acquisition agreement.',minute=2,official=False,
+             title='AlphaCompute and Beacon Terminate Acquisition Agreement')
+    fact=extract_event(end)
+    assert fact.actors==(('party_a','AlphaCompute'),('party_b','Beacon'))
+    assert fact.stage=='termination_agreed' and '同意终止' in fact.headline
+    upsert_news_items(worker.news_db_path,[talks,end])
+    assert asyncio.run(worker.process_item(talks)) is None
+    queue=asyncio.run(worker.process_item(end));assert queue
+    with store.connect() as db:
+        text=db.execute('SELECT message_text FROM outbox WHERE id=?',(queue,)).fetchone()[0]
+        assert '同意终止' in text and '规则只识别到' not in text
+    assert sender.calls==[]
+
+
+def test_old_outage_requires_current_status_even_with_new_comparison_enabled(tmp_path):
+    worker,store,sender,_=setup_worker(tmp_path)
+    worker.event_evidence_enabled=True;worker.clock=lambda:NOW+timedelta(hours=1)
+    worker.recovery_started_at=worker.clock()
+    item=news('outage','Beacon experienced a service outage in the London region, causing disruptions for major UK banks and public institutions.')
+    assert extract_event(item).kind=='service_outage'
+    outcome=asyncio.run(worker.evaluate_item(item))
+    assert outcome.decision.action=='REVIEW_PENDING'
+    assert outcome.novelty.reason=='recovered_outage_current_status_unknown'
+    assert worker.persist_outcome(item,outcome) is None and sender.calls==[]
+
+
+def test_refund_reprint_does_not_repeat_a_sent_plan_with_the_same_refund_fact():
+    first=news('plan',title='Beacon Plans to End Pickup Production by Mid-2027 and Refund Outstanding Customer Deposits',official=False)
+    refund=news('refund','Key TakeawaysLeader says Beacon will refund many Pickup deposits because it cannot fill every order.',
+                title='Leader Says Beacon Will Refund a Lot of Pickup Deposits',minute=2,official=False)
+    assert extract_event(refund).kind=='product_deposits_refund'
+    assert same_event(first,refund,CONTEXT)
+    assert assess(refund,[first],[first.id]).status=='duplicate'
+    without_refund=first.model_copy(update={'title':'Beacon Plans to End Pickup Production by Mid-2027'})
+    assert assess(refund,[without_refund],[without_refund.id]).status=='material_update'
+
+
+def test_conflicting_media_coupon_requires_review_like_conflicting_amount():
+    official=news('official','Beacon priced $3 billion of five-tranche senior notes with fixed coupon 4%.',minute=0)
+    media=news('media','Beacon priced $3 billion of five-tranche senior notes with fixed coupon 5%.',minute=1,official=False)
+    assert assess(media,[official],[official.id]).status=='review_pending'
+
+
+def test_same_stage_exchange_ratio_change_survives_dedup():
+    first=news('first','AlphaCompute announced a definitive agreement to acquire Beacon. Each Beacon share will be exchanged for 4.5 AlphaCompute shares.',minute=0)
+    later=news('amended','AlphaCompute announced a definitive agreement to acquire Beacon. Each Beacon share will be exchanged for 5.0 AlphaCompute shares.',minute=1)
+    result=assess(later,[first],[first.id])
+    assert result.status=='material_update'
+    assert '换5股' in extract_event(later).headline
+
+
+def test_review_budget_has_explicit_terminal_and_next_trigger(tmp_path):
+    _,store,_,_=setup_worker(tmp_path);item=priced()
+    for index in range(3):
+        assert store.claim_pending_review(item,str(index))
+        store.finish_pending_review(item,str(index),result='waiting_new_evidence',reason='specific_fact_gap')
+    with store.connect() as db:
+        row=db.execute("SELECT result,reason FROM pending_review_attempts WHERE evidence_fingerprint='2'").fetchone()
+        assert row['result']=='review_budget_exhausted'
+        assert 'new_article_version_or_manual_review' in row['reason']
+
+
+def test_slow_material_review_does_not_permanently_starve_other_candidates(tmp_path,monkeypatch):
+    import time
+    from app.alerts.decision import AlertDecision
+    worker,store,_,base=setup_worker(tmp_path)
+    worker.event_evidence_enabled=True;worker.clock=lambda:NOW+timedelta(hours=1)
+    store.establish_baseline([base])
+    candidates=[priced().model_copy(update={'id':key}) for key in ['a-heavy','z-light']]
+    upsert_news_items(worker.news_db_path,candidates)
+    for item in candidates:
+        store.record_decision(item=item,decision=AlertDecision(action='REVIEW_PENDING',evidence_ids=[item.id]),
+                              event_id=None,message_text=None,destination='fixture-local',enqueue=False,
+                              ai_started_at=None,ai_finished_at=None)
+    original=worker._local_evidence
+    def slow(item):
+        if item.id=='a-heavy':time.sleep(.27)
+        return original(item)
+    monkeypatch.setattr(worker,'_local_evidence',slow)
+    assert asyncio.run(worker._review_new_local_evidence(candidates))==2
+    with store.connect() as db:
+        assert db.execute('SELECT count(*) FROM pending_review_attempts').fetchone()[0]==2
+        assert db.execute('SELECT count(*) FROM outbox').fetchone()[0]==0
+
+
+def test_price_reaction_title_without_new_disclosure_is_not_a_notice(tmp_path):
+    worker,store,sender,_=setup_worker(tmp_path);worker.event_evidence_enabled=True
+    item=news('reaction',title='Beacon Rallies as Strong Earnings, Higher Guidance, and Momentum Lift Shares',official=False)
+    assert extract_event(item) is None
+    outcome=asyncio.run(worker.evaluate_item(item))
+    assert outcome.decision.action=='SILENT'
+    assert worker.persist_outcome(item,outcome) is None and sender.calls==[]

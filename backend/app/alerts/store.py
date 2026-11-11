@@ -637,9 +637,11 @@ class AlertStore:
                               "ORDER BY article_id LIMIT ?",(cursor,limit)).fetchall()
             if not rows and cursor:
                 rows=conn.execute("SELECT article_id FROM article_state WHERE decision_action='REVIEW_PENDING' ORDER BY article_id LIMIT ?",(limit,)).fetchall()
-            if rows:
-                conn.execute('INSERT OR REPLACE INTO worker_meta VALUES(?,?,?)',('pending_review_cursor',rows[-1]['article_id'],_iso(self.clock())))
         return [row['article_id'] for row in rows]
+
+    def advance_pending_review_cursor(self, article_id: str) -> None:
+        with self.connect() as conn:
+            conn.execute('INSERT OR REPLACE INTO worker_meta VALUES(?,?,?)',('pending_review_cursor',article_id,_iso(self.clock())))
 
     def claim_pending_review(self, item: NewsItem, fingerprint: str) -> bool:
         """Claim before work; crash recovery must not loop the same evidence."""
@@ -655,6 +657,16 @@ class AlertStore:
 
     def finish_pending_review(self, item: NewsItem, fingerprint: str, *, result: str, reason: str) -> None:
         with self.connect() as conn:
+            count=conn.execute('SELECT count(*) FROM pending_review_attempts WHERE article_id=? AND content_version=?',
+                               (item.id,item.content_version())).fetchone()[0]
+            if count>=3 and result in {'waiting_new_evidence','waiting_for_new_evidence'}:
+                result='review_budget_exhausted'
+                try:
+                    payload=json.loads(reason)
+                except (ValueError,TypeError):
+                    payload={'gap':reason}
+                payload['next_trigger']='new_article_version_or_manual_review'
+                reason=json.dumps(payload,ensure_ascii=False)
             conn.execute('UPDATE pending_review_attempts SET result=?,reason=? WHERE article_id=? AND content_version=? AND evidence_fingerprint=?',
                          (result,reason,item.id,item.content_version(),fingerprint))
 

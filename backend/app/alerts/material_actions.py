@@ -47,6 +47,16 @@ def _article_source(item) -> bool:
         "www.reuters.com", "www.bloomberg.com", "www.benzinga.com", "www.morningstar.com", "www.wsj.com", "www.ft.com", "www.marketscreener.com", "www.barchart.com"}
 
 
+def acquisition_exchange_ratio(text: str, buyer: str, target: str) -> str | None:
+    """Only an explicit per-target-share exchange for named buyer shares."""
+    if not buyer or not target:
+        return None
+    pattern=(r'\bEach '+re.escape(target)+r' share will be exchanged for (\d+(?:\.\d+)?) '
+             +re.escape(buyer)+r' shares\b')
+    match=re.search(pattern,text)
+    return f'{Decimal(match[1]).normalize():f}' if match else None
+
+
 def extract_material_action(item, fact, money_zh):
     """Extract concrete legal/capital/customer actions from bounded body clauses."""
     body = item.raw_text or ""
@@ -128,10 +138,23 @@ def extract_material_action(item, fact, money_zh):
                         amount=(annual['low'],annual['high']),importance='公司明确给出新年度经营指标区间',eligible=valid,reason='' if valid else 'guidance_range_numbers_invalid')
         agreement = re.match(rf'(?P<buyer>{entity})\s+(?:has )?(?:announced|signed|entered into)\s+(?:a |the )?definitive agreement to (?:acquire|buy)\s+(?:(?:[a-z][a-z-]*|AI)\s+){{0,6}}(?P<target>{entity})(?=\s*\(|\s+(?:to|for)\s+|[,.;]|$)', action_clause)
         if agreement and (_article_source(item) or item.source.casefold()=='investing.com'):
+            ratio=acquisition_exchange_ratio(body,agreement['buyer'],agreement['target'].rstrip('.'))
+            terms=f"每股{agreement['target'].rstrip('.')}换{ratio}股{agreement['buyer']}股票。" if ratio else ''
             return fact('company_acquisition', (('buyer',agreement['buyer']),('target',agreement['target'].rstrip('.'))),
-                        '宣布确定性收购协议','definitive_agreement',clause,
-                        f"媒体报道：{agreement['buyer']}宣布收购{agreement['target'].rstrip('.')}的确定性协议；尚不等于交割完成。",'','',
+                        '宣布确定性收购协议','definitive_agreement',body if ratio else clause,
+                        f"媒体报道：{agreement['buyer']}宣布收购{agreement['target'].rstrip('.')}的确定性协议；尚不等于交割完成。"+terms,'','',
                         importance='明确交易双方与确定性协议阶段')
+        joint_end = re.match(rf'(?P<a>{entity}) and (?P<b>{entity})\s+'
+            r'(?P<action>agreed to terminate|have terminated|terminated) their acquisition agreement[.]?$',action_clause)
+        if joint_end and _article_source(item):
+            planned=joint_end['action']=='agreed to terminate'
+            a,b=joint_end['a'].rstrip('.'),joint_end['b'].rstrip('.')
+            return fact('company_acquisition',(('party_a',a),('party_b',b)),
+                        '同意终止收购协议' if planned else '终止收购协议',
+                        'termination_agreed' if planned else 'terminated',clause,
+                        f"{a}与{b}{'同意终止' if planned else '已终止'}双方收购协议。"+
+                        ('该句只确认双方同意终止，未证明终止手续已全部完成。' if planned else ''),'','',
+                        importance='同句明确双方、收购协议及终止动作；不按先后顺序臆定买方和标的')
         reversal = re.match(rf'(?P<buyer>{entity})\s+(?:has )?(?P<action>denied|cancelled|canceled|terminated)\s+'
             rf'(?:reports (?:of|that it plans to)\s+(?:acquiring\s+)?|(?:its |the )?(?:agreement|deal) to acquire\s+)(?P<target>{entity})(?=\s*[,.;]|$)',action_clause)
         if reversal and _article_source(item):
@@ -503,6 +526,12 @@ def extract_reported_product_or_tranches(item, fact):
         return fact('product_deposits_refund',(('issuer',refund['issuer']),),'计划退还未交付订单订金','planned',item.title,
                     f"媒体报道：{refund['speaker']}称{refund['issuer']}将退还多笔{refund['product']}订金；未给出退款总额，也不是已完成退款。",'','',
                     field='title',importance='标题和摘要均明确公司、产品与未履约订单退款计划')
+    attributed_refund = re.match(rf'(?P<speaker>{NAME}) says (?P<issuer>{NAME}) will refund (?:many|a lot of) (?P<product>{NAME}) deposits\b',
+                                re.sub(r'^Key Takeaways\s*','',(item.raw_text or '').strip()))
+    if attributed_refund and item.title.startswith(attributed_refund['speaker']+' Says '+attributed_refund['issuer']+' Will Refund '):
+        return fact('product_deposits_refund',(('issuer',attributed_refund['issuer']),),'计划退还未交付订单订金','planned',item.raw_text,
+                    f"媒体报道：{attributed_refund['speaker']}称{attributed_refund['issuer']}将退还多笔{attributed_refund['product']}订金；未给出退款总额，也不是已完成退款。",'','',
+                    importance='标题提供同一具名归因，正文独立绑定公司、产品和未来退款；不依赖标题引号样式')
     return None
 
 

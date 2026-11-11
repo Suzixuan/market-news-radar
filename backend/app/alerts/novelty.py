@@ -231,6 +231,13 @@ class EventNoveltyGate:
         previous_identities = {_fact_identity(fact) for fact in previous_facts}
         new_facts = tuple(fact for fact in facts if _fact_identity(fact) not in previous_identities)
         commentary = any(re.search(pattern, text, re.I) for pattern in _COMMENTARY_PATTERNS)
+        # A price reaction with causal topic nouns is not itself a new company
+        # disclosure. Preserve concrete parsed events on the existing fast path.
+        reaction = re.match(r'^[A-Z][\w .&-]{0,75}\s+(?:rallies|jumps|surges|tumbles|slides|falls|rises)\s+(?:as|on|after|amid)\b',item.title,re.I)
+        if reaction:
+            from app.alerts.breaking_evidence import extract_event
+            concrete=extract_event(item)
+            commentary = commentary or not (concrete and concrete.eligible)
         retrospective = any(re.search(pattern, text, re.I) for pattern in _RETROSPECTIVE_PATTERNS)
         disclosure = any(re.search(pattern, text, re.I) for pattern in _CURRENT_DISCLOSURE_PATTERNS)
         freshness_cue = any(re.search(pattern, text, re.I) for pattern in _FRESHNESS_CUE_PATTERNS)
@@ -434,19 +441,95 @@ def _parts(fact) -> set[str]:
     return {numbers.get(n.casefold(),n) for n in re.findall(r'\b(\d+|two|three|four|five|six|seven|eight|nine|ten)[- ](?:part|tranche)', fact.quote, re.I)}
 
 
+def _maturities(fact) -> set[str]:
+    return set(re.findall(r'\b(?:due|maturing in)\s+(20\d{2})\b',fact.quote,re.I))
+
+
+def _currency(fact) -> str:
+    if re.search(r'\beuros?|EUR\b|欧元',fact.quote,re.I):
+        return 'EUR'
+    return 'USD' if re.search(r'\$|\bUSD\b|美元',fact.quote,re.I) else ''
+
+
+def _coupons(fact) -> set[str]:
+    values=set()
+    for match in re.finditer(r'\b(?:fixed )?coupons? (?:from )?(\d+(?:\.\d+)?)%\s*(?:to (\d+(?:\.\d+)?)%)?',fact.quote,re.I):
+        values.update(v+'%' for v in match.groups() if v)
+    for match in re.finditer(r'\bcoupons? (?:of |at |rate of )(\d+(?:\.\d+)?)%',fact.quote,re.I):
+        values.add(match[1]+'%')
+    return values
+
+
+def event_branch(fact) -> str:
+    if (fact.kind=='company_acquisition' and fact.stage=='reported_talks'
+            and re.search(r'\b(?:reopening|resuming|restarting) (?:discussions|talks)\b',fact.quote,re.I)
+            and re.search(r'\b(?:earlier|previous) (?:transaction|deal|agreement) (?:was |had been )?(?:unwound|terminated|cancelled)\b',fact.quote,re.I)):
+        return 'reopened_talks'
+    return fact.stage
+
+
+def _product_object(fact) -> str | None:
+    product=r'([A-Z][\w-]+(?: [A-Z][\w-]+){0,2}?)'
+    patterns=[r'(?i:\b(?:end|stop|discontinue|wind[- ]down)\w*)\s+'+product+r'\s+(?i:production)\b',
+              r'(?i:\bproduction of)\s+'+product+r'(?=[,.;]|$)',
+              r'(?i:\brefund)\s+(?:[“"][^”"]+[”"] of\s+|many\s+|outstanding\s+)?'+product+r'\s+(?i:deposits)\b']
+    return next((m[1].casefold() for pattern in patterns if (m:=re.search(pattern,fact.quote))),None)
+
+
+def event_atoms(fact) -> frozenset[str]:
+    """Missing detail is not a new fact or a withdrawal of previously sent terms."""
+    from app.alerts.breaking_evidence import money_zh
+    atoms={'family:'+event_family(fact)}
+    atoms.update('amount:'+money_zh(value) for value in fact.money)
+    if event_family(fact)=='capital_offering':
+        atoms.add('instrument:'+_offering_instrument(fact))
+        if _currency(fact): atoms.add('currency:'+_currency(fact))
+        atoms.update('parts:'+v for v in _parts(fact))
+        atoms.update('maturity:'+v for v in _maturities(fact))
+        atoms.update('coupon:'+v for v in _coupons(fact))
+    elif event_family(fact)=='product_exit':
+        if _product_object(fact): atoms.add('product:'+_product_object(fact))
+        if fact.kind=='product_production_exit': atoms.add('action:production_exit')
+        if re.search(r'\brefund\b.{0,80}\bdeposits\b',fact.quote,re.I): atoms.add('action:deposits_refund')
+        for match in re.finditer(r'\bby (?P<mid>Mid-)?(?P<year>20\d{2})\b|\b(?:around|by|in) the middle of (?P<middle>20\d{2})\b',fact.quote,re.I):
+            atoms.add('deadline:'+('mid-' if match['mid'] or match['middle'] else '')+(match['year'] or match['middle']))
+    elif fact.kind=='company_acquisition':
+        from app.alerts.material_actions import acquisition_exchange_ratio
+        ratio=acquisition_exchange_ratio(fact.quote,dict(fact.actors).get('buyer',''),dict(fact.actors).get('target',''))
+        if ratio:atoms.add('exchange_ratio:'+ratio)
+    elif fact.kind=='contract_agreement':
+        atoms.update('term:'+v.casefold() for v in re.findall(r'\b(?:multi-year|\d+-year)\b',fact.quote,re.I))
+    elif fact.kind=='buyback_authorization':
+        atoms.add('instrument:preferred' if re.search(r'\bpreferred stock\b',fact.quote,re.I) else 'instrument:shares')
+    else:
+        atoms.add('bound_claim:'+re.sub(r'\s+',' ',fact.headline).casefold())
+    return frozenset(atoms)
+
+
 def same_event(left: NewsItem, right: NewsItem, context: dict) -> bool:
     """A local comparison within the original Story; no symbol-only merging."""
     from app.alerts.breaking_evidence import extract_event, money_zh
     a,b = extract_event(left),extract_event(right)
     if not a or not b or not a.eligible or not b.eligible:
         return False
-    if event_family(a)!=event_family(b) or event_roles(a,context)!=event_roles(b,context):
+    if event_family(a)!=event_family(b):
         return False
+    roles_a,roles_b=event_roles(a,context),event_roles(b,context)
+    if roles_a!=roles_b:
+        joint_reversal = (a.kind==b.kind=='company_acquisition' and
+            any(role=='party_a' for role,_ in (*roles_a,*roles_b)) and
+            {name for _,name in roles_a}=={name for _,name in roles_b})
+        if not joint_reversal:
+            return False
     if a.kind == b.kind == 'company_acquisition':
         return True  # Buyer AND target must match, not just one watchlist ticker.
     if event_family(a)=='capital_offering':
         instrument = _offering_instrument(a)
         if not instrument or instrument!=_offering_instrument(b):
+            return False
+        if _currency(a) and _currency(b) and _currency(a)!=_currency(b):
+            return False
+        if _maturities(a) and _maturities(b) and not (_maturities(a)&_maturities(b)):
             return False
         if left.accession_number and left.accession_number==right.accession_number:
             return True
@@ -457,12 +540,11 @@ def same_event(left: NewsItem, right: NewsItem, context: dict) -> bool:
         return bool((_parts(a) and _parts(a)==_parts(b)) or
                     (a.money and {money_zh(v) for v in a.money}=={money_zh(v) for v in b.money}))
     if event_family(a)=='product_exit':
-        def product(fact):
-            m=re.search(r'\b(?:end|stop|discontinue|wind[- ]down|refund)\w*\s+(?:production of\s+)?(?:[“"a-z]+\s+){0,3}?([A-Z][\w-]+)',fact.quote)
-            return m[1].casefold() if m else None
-        return bool(product(a) and product(a)==product(b))
+        return bool(_product_object(a) and _product_object(a)==_product_object(b))
     if a.kind=='contract_agreement' and len(a.actors)>1:
         return bool(re.search(r'cloud',a.quote,re.I) and re.search(r'cloud',b.quote,re.I))
+    if a.kind==b.kind=='buyback_authorization':
+        return bool(a.money and b.money and event_atoms(a)==event_atoms(b))
     if left.url and left.url==right.url:
         return True
     return False
@@ -472,9 +554,9 @@ def event_terms(fact) -> tuple:
     """Compare issuer-bound terms, never every incidental dollar/date in a story."""
     from app.alerts.breaking_evidence import money_zh, fact_identity
     if event_family(fact)=='capital_offering':
-        return (event_family(fact), _offering_instrument(fact), tuple(sorted(money_zh(v) for v in fact.money)),
+        return (event_family(fact), _offering_instrument(fact), _currency(fact), tuple(sorted(money_zh(v) for v in fact.money)),
                 tuple(sorted(_parts(fact))), tuple(sorted(set(re.findall(r'\b\d+(?:\.\d+)?%',fact.quote)))),
-                tuple(sorted(set(re.findall(r'\bdue\s+(20\d{2})\b',fact.quote,re.I)))))
+                tuple(sorted(_maturities(fact))))
     if fact.kind=='company_acquisition':
         return (fact.kind,tuple(sorted(money_zh(v) for v in fact.money)))
     if fact.kind=='contract_agreement':
@@ -489,7 +571,7 @@ def compare_evidence(item: NewsItem, others: Sequence[NewsItem], *, context: dic
     fact=extract_event(item)
     if not fact or not fact.eligible:
         return None
-    relations=[];result=None;fresh=event_terms(fact)
+    relations=[];results=[];fresh=event_atoms(fact)
     rank_groups = {
         'capital_offering': {'announced':0,'announced_planned':0,'launched':1,'priced':2,'completed':3},
         'company_acquisition': {'reported_talks':0,'reported_agreement':1,'definitive_agreement':2,'approved':3,'completed':4},
@@ -497,39 +579,54 @@ def compare_evidence(item: NewsItem, others: Sequence[NewsItem], *, context: dic
     }
     rank=rank_groups.get(event_family(fact),{})
     observed=[]
-    for other in others:
+    current_branch=event_branch(fact)
+    for other in sorted(others,key=lambda value:(value.id,value.content_version())):
         if other.id==item.id or available_at(other)>now or not same_event(item,other,context):
             continue
         previous=extract_event(other);observed.append(other)
-        old_stage,new_stage=previous.stage,fact.stage
-        same=event_terms(previous)==fresh and old_stage==new_stage
+        old_stage,new_stage=event_branch(previous),current_branch
+        same=fresh.issubset(event_atoms(previous)) and old_stage==new_stage
         authority = other.official_source is True or item.official_source is not True
         later = (other.source_updated_at_utc or other.published_at_utc)>(item.source_updated_at_utc or item.published_at_utc)
-        reversed_stages={'denied','cancelled','withdrawn','reported_cancelled','reinstated'}
+        reversed_stages={'denied','cancelled','terminated','termination_agreed','withdrawn','reported_cancelled','reinstated'}
         relation='supports' if same else 'updates'
         if later and authority and old_stage in reversed_stages:
-            relation='supersedes';result=('duplicate','superseded_by_known_reversal')
+            relation='supersedes';results.append(('duplicate','superseded_by_known_reversal'))
         elif new_stage in reversed_stages and later and authority and old_stage!=new_stage:
-            relation='conflicts';result=('review_pending','conflicting_event_branches')
+            relation='conflicts';results.append(('review_pending','conflicting_event_branches'))
         elif old_stage in rank and new_stage in rank and rank[old_stage]>rank[new_stage] and authority:
-            relation='supersedes';result=('duplicate','superseded_by_later_known_stage')
-        elif old_stage==new_stage and not same and previous.money and fact.money and set(previous.money)!=set(fact.money):
+            relation='supersedes';results.append(('duplicate','superseded_by_later_known_stage'))
+        elif old_stage==new_stage and not same and any(
+                (new_values:={v for v in fresh if v.startswith(prefix)}) and
+                (old_values:={v for v in event_atoms(previous) if v.startswith(prefix)}) and
+                not new_values.issubset(old_values)
+                for prefix in ('amount:','coupon:','exchange_ratio:')):
             relation='conflicts'
-            if later and authority:
-                result=('review_pending','conflicting_event_terms')
+            if (later and authority) or (other.official_source is True and item.official_source is not True):
+                results.append(('review_pending','conflicting_event_terms'))
         relations.append(dict(article_id=other.id,version=other.content_version(),relation=relation,
                               published_at=other.published_at_utc.isoformat(),available_at=available_at(other).isoformat(),
                               source=other.source,official=other.official_source is True,fact=previous.audit()))
+    # The comparison result cannot depend on database/Provider iteration order.
+    # Known supersession prevents an obsolete candidate from re-entering outbox;
+    # conflicts remain explicitly recorded even when the old candidate is moot.
+    order={'superseded_by_known_reversal':0,'superseded_by_later_known_stage':1,
+           'conflicting_event_branches':2,'conflicting_event_terms':3}
+    result=min(results,key=lambda value:order[value[1]]) if results else None
     sent=[other for other in observed if other.id in notified_ids]
     if result is None and sent:
-        if any(extract_event(other).stage==fact.stage and event_terms(extract_event(other))==fresh for other in sent):
+        sent_current=[extract_event(other) for other in sent if event_branch(extract_event(other))==current_branch]
+        known_atoms=set().union(*(event_atoms(previous) for previous in sent_current))
+        if sent_current and fresh.issubset(known_atoms):
             result=('duplicate','same_structured_facts_already_notified')
-        elif any(extract_event(other).stage!=fact.stage or event_terms(extract_event(other))!=fresh for other in sent):
+        else:
             result=('material_update','source_bound_event_terms_or_stage_changed')
     if not result:
         result=('new_fact','first_current_source_bound_event')
     audit=dict(status='evidence_updated' if result[0]=='material_update' else 'latest_acquired_evidence',
                candidate=fact.audit(),relations=relations,checked_at=now.isoformat(),
                coverage='local_acquired_only_no_external_verification',notified_ids=sorted(notified_ids))
-    keys=tuple(sorted(set(material_fact_keys(item)) | {'event_stage:'+fact.stage}))
+    audit['event_branch']=current_branch
+    audit['unresolved_conflicts']=[r['article_id'] for r in relations if r['relation']=='conflicts']
+    keys=tuple(sorted(set(material_fact_keys(item)) | {'event_stage:'+fact.stage,'event_branch:'+current_branch}))
     return NoveltyAssessment(*result,keys,keys if result[0] in {'new_fact','material_update'} else (),audit)

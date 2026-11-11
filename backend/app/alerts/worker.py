@@ -424,7 +424,9 @@ class AlertWorker:
                     if state is not None:
                         # Existing commentary suppression stays unless there is a
                         # concrete new stage/terms or known contradiction.
-                        if state.status!='new_fact' or novelty.status not in {'commentary','duplicate','stale'}:
+                        if novelty.reason=='recovered_outage_current_status_unknown':
+                            novelty=replace(novelty,evidence_state=state.evidence_state)
+                        elif state.status!='new_fact' or novelty.status not in {'commentary','duplicate','stale','review_pending'}:
                             novelty=state
                         else:
                             novelty=replace(novelty,evidence_state=state.evidence_state)
@@ -581,38 +583,68 @@ class AlertWorker:
                     re.search(r'(?<!\w)'+re.escape(name)+r'(?!\w)',other.title+' '+(other.raw_text or ''),re.I) for name in names))]
 
     async def _review_new_local_evidence(self, items: list[NewsItem]) -> int:
-        """After new work, recheck at most three material candidates per scan."""
+        """Bounded historical audit; only NEW NewsItems own automatic notices."""
         if self.decisions.available or self.policy is None:
             return 0
         from app.alerts.breaking_evidence import extract_event
+        from app.alerts.novelty import same_event,event_roles,event_atoms,event_branch
         count=0
         ids=self.store.pending_review_ids(limit=100)
-        for item in list_news_items_by_ids(self.news_db_path,ids):
+        candidates={item.id:item for item in list_news_items_by_ids(self.news_db_path,ids)}
+        last_checked=None
+        for article_id in ids:
+            item=candidates.get(article_id)
+            if item is None:
+                last_checked=article_id
+                continue
             assessment=self._assess_rules(item)
             if not assessment.is_critical:
+                last_checked=article_id
                 continue
-            related=[other for other in self._local_evidence(item) if
-                     (fact:=extract_event(other)) and fact.eligible and
-                     _same_rule_story(item,other,symbol_context=self.policy.rules.watchlist.symbol_details)]
             fact=extract_event(item)
+            context=self.policy.rules.watchlist.symbol_details
+            existing=self.store.event_id_for_article(item.id)
+            related=[]
+            for other in self._local_evidence(item):
+                other_fact=extract_event(other)
+                if not other_fact or not other_fact.eligible:
+                    continue
+                if ((fact and fact.eligible and same_event(item,other,context)) or
+                        (not (fact and fact.eligible) and existing and self.store.event_id_for_article(other.id)==existing)):
+                    related.append(other)
+            last_checked=article_id
             # A parser fix can complete an old material candidate once. Later
             # reviews need a different acquired source/version fingerprint.
             if not related and not (fact and fact.eligible):
                 continue
-            fingerprint=hashlib.sha256(json.dumps(sorted((other.id,other.content_version()) for other in related),sort_keys=True).encode()).hexdigest()
+            signatures={}
+            for evidence in [item,*related]:
+                parsed=extract_event(evidence)
+                if parsed and parsed.eligible:
+                    key=json.dumps(dict(roles=event_roles(parsed,context),branch=event_branch(parsed),
+                        official=evidence.official_source is True),sort_keys=True)
+                    signatures.setdefault(key,set()).update(event_atoms(parsed))
+            fingerprint=hashlib.sha256(json.dumps(sorted((k,sorted(v)) for k,v in signatures.items())).encode()).hexdigest()
             if not self.store.claim_pending_review(item,fingerprint):
                 continue
             try:
                 outcome=await self.evaluate_item(item)
-                self.persist_outcome(item,outcome)
-                self.store.finish_pending_review(item,fingerprint,result=outcome.decision.action,
-                    reason=outcome.decision.reason_if_not_pushed or (outcome.novelty.reason if outcome.novelty else 'source_bound_material_event'))
+                action=outcome.decision.action
+                result=('awaiting_explicit_history_review' if action in {'BREAKING','MATERIAL_UPDATE'} else
+                        'waiting_new_evidence' if action=='REVIEW_PENDING' else 'ignored')
+                self.store.finish_pending_review(item,fingerprint,result=result,
+                    reason=json.dumps(dict(decision=outcome.decision.model_dump(),
+                        gap=outcome.decision.reason_if_not_pushed or (outcome.novelty.reason if outcome.novelty else ''),
+                        evidence_state=outcome.novelty.evidence_state if outcome.novelty else None,
+                        next_trigger='explicit_history_review' if result=='awaiting_explicit_history_review' else 'new_material_evidence_or_version'),ensure_ascii=False))
             except Exception:
                 self.store.finish_pending_review(item,fingerprint,result='waiting_for_new_evidence',reason='local_review_failed_no_automatic_repeat')
-                raise
+                # Review failure cannot abort new-news processing/delivery.
             count+=1
             if count>=3:
                 break
+        if last_checked is not None:
+            self.store.advance_pending_review_cursor(last_checked)
         return count
 
     def _known_later_stage(self, item: NewsItem) -> str | None:
