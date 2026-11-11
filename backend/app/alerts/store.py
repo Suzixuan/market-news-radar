@@ -657,6 +657,25 @@ class AlertStore:
 
     def finish_pending_review(self, item: NewsItem, fingerprint: str, *, result: str, reason: str) -> None:
         with self.connect() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if result=='resolved_by_evidence':
+                payload=json.loads(reason)
+                evidence=conn.execute('SELECT content_version,decision_action FROM article_state WHERE article_id=?',
+                                      (payload['evidence_id'],)).fetchone()
+                row=conn.execute("SELECT decision_json FROM article_state WHERE article_id=? AND content_version=? AND decision_action='REVIEW_PENDING'",
+                                 (item.id,item.content_version())).fetchone()
+                if (row and evidence and evidence['content_version']==payload['evidence_content_version']
+                        and evidence['decision_action'] in {'BREAKING','MATERIAL_UPDATE','SILENT'}):
+                    original=json.loads(row['decision_json'])
+                    payload['original_decision']=original
+                    decision={**original,'action':'SILENT','reason_if_not_pushed':'resolved_by_exact_official_evidence:'+payload['evidence_id']}
+                    conn.execute("UPDATE article_state SET decision_action='SILENT',decision_json=? WHERE article_id=? AND content_version=? AND decision_action='REVIEW_PENDING'",
+                                 (json.dumps(decision,ensure_ascii=False),item.id,item.content_version()))
+                else:
+                    result='waiting_new_evidence'
+                    payload['gap']='index_or_official_evidence_changed_before_resolution'
+                    payload['next_trigger']='new_material_evidence_or_version'
+                reason=json.dumps(payload,ensure_ascii=False)
             count=conn.execute('SELECT count(*) FROM pending_review_attempts WHERE article_id=? AND content_version=?',
                                (item.id,item.content_version())).fetchone()[0]
             if count>=3 and result in {'waiting_new_evidence','waiting_for_new_evidence'}:

@@ -380,3 +380,89 @@ Per 2031 Note
     assert not (extract_event(mismatched) and extract_event(mismatched).eligible)
     spoof=item.model_copy(update={'url':'https://www.moomoo.com/news/notice/1234'})
     assert not (extract_event(spoof) and extract_event(spoof).eligible)
+
+
+def test_exact_official_original_resolves_noncritical_index_without_history_outbox(tmp_path):
+    worker,store,sender,base=setup_worker(tmp_path)
+    worker.event_evidence_enabled=True;worker.clock=lambda:NOW+timedelta(hours=1)
+    accession='0000000123-26-000456'
+    index=news('index',title='Beacon | 424B5: Prospectus').model_copy(update={'accession_number':accession})
+    upsert_news_items(worker.news_db_path,[index]);store.establish_baseline([base])
+    assert not worker._assess_rules(index).is_critical
+    assert asyncio.run(worker.process_item(index)) is None
+    original=priced().model_copy(update={'accession_number':accession,'filing_type':'424B5',
+        'url':'https://www.sec.gov/Archives/edgar/data/123/000000012326000456/final.htm'})
+    upsert_news_items(worker.news_db_path,[original])
+    stats=asyncio.run(worker.scan_once())
+    assert stats['pending_reviewed']==1 and stats['would_send']==1
+    with store.connect() as db:
+        row=db.execute("SELECT decision_action FROM article_state WHERE article_id='index'").fetchone()
+        assert row[0]=='SILENT'
+        audit=db.execute('SELECT result,reason FROM pending_review_attempts').fetchone()
+        import json
+        reason=json.loads(audit['reason'])
+        assert audit['result']=='resolved_by_evidence'
+        assert reason['original_decision']['action']=='REVIEW_PENDING'
+        assert reason['evidence_id']==original.id
+        assert db.execute('SELECT count(*) FROM outbox').fetchone()[0]==1
+    assert asyncio.run(worker.scan_once())['pending_reviewed']==0
+    assert sender.calls==[]
+
+
+def test_same_issuer_form_and_date_without_accession_does_not_resolve_index(tmp_path):
+    worker,store,_,_=setup_worker(tmp_path)
+    worker.event_evidence_enabled=True;worker.clock=lambda:NOW+timedelta(hours=1)
+    index=news('index',title='Beacon | 424B5: Prospectus')
+    upsert_news_items(worker.news_db_path,[index]);store.establish_baseline([])
+    asyncio.run(worker.process_item(index))
+    source=priced().model_copy(update={'accession_number':'0000000123-26-000456','filing_type':'424B5',
+        'url':'https://www.sec.gov/Archives/edgar/data/123/000000012326000456/final.htm'})
+    upsert_news_items(worker.news_db_path,[source]);asyncio.run(worker.scan_once())
+    with store.connect() as db:
+        assert db.execute("SELECT decision_action FROM article_state WHERE article_id='index'").fetchone()[0]=='REVIEW_PENDING'
+        assert db.execute('SELECT count(*) FROM pending_review_attempts').fetchone()[0]==0
+
+
+def test_wrong_subject_or_unprocessed_official_document_cannot_resolve(tmp_path):
+    worker,store,_,_=setup_worker(tmp_path)
+    worker.event_evidence_enabled=True;worker.clock=lambda:NOW+timedelta(hours=1)
+    accession='0000000123-26-000456'
+    index=news('index',title='AlphaCompute | 424B5: Prospectus').model_copy(update={'accession_number':accession})
+    source=priced().model_copy(update={'accession_number':accession,'filing_type':'424B5',
+        'url':'https://www.sec.gov/Archives/edgar/data/123/000000012326000456/final.htm'})
+    upsert_news_items(worker.news_db_path,[index,source]);asyncio.run(worker.process_item(source))
+    assert worker._exact_official_evidence(index,worker._assess_rules(index)) is None
+    matching=index.model_copy(update={'title':'Beacon | 424B5: Prospectus'})
+    unseen=source.model_copy(update={'id':'not-processed'})
+    upsert_news_items(worker.news_db_path,[unseen])
+    # A matching original must have its own processed version, not just exist.
+    with store.connect() as db:db.execute('DELETE FROM article_state WHERE article_id=?',(source.id,))
+    assert worker._exact_official_evidence(matching,worker._assess_rules(matching)) is None
+
+
+def test_source_content_failure_is_a_specific_pending_gap_not_a_fact(tmp_path):
+    worker,_,sender,_=setup_worker(tmp_path);worker.event_evidence_enabled=True
+    item=news('gated',title='Beacon | 424B5: Prospectus')
+    item=item.model_copy(update={'provider_metadata':{'mnr_content_probe':{
+        'url':item.url,'content_status':'javascript_gate'}}})
+    outcome=asyncio.run(worker.evaluate_item(item))
+    assert outcome.decision.action=='REVIEW_PENDING'
+    assert outcome.decision.reason_if_not_pushed=='fact_gap:filing_identity_and_content_unverified:javascript_gate'
+    assert worker.persist_outcome(item,outcome) is None and sender.calls==[]
+
+
+def test_resolution_rechecks_evidence_version_atomically_before_closing_index(tmp_path):
+    import json
+    worker,store,_,_=setup_worker(tmp_path)
+    worker.event_evidence_enabled=True
+    index=news('index',title='Beacon | 424B5: Prospectus')
+    asyncio.run(worker.process_item(index))
+    source=priced();asyncio.run(worker.process_item(source))
+    assert store.claim_pending_review(index,'exact-document')
+    with store.connect() as db:
+        db.execute('UPDATE article_state SET content_version=? WHERE article_id=?',('changed',source.id))
+    store.finish_pending_review(index,'exact-document',result='resolved_by_evidence',reason=json.dumps({
+        'evidence_id':source.id,'evidence_content_version':source.content_version()}))
+    with store.connect() as db:
+        assert db.execute("SELECT decision_action FROM article_state WHERE article_id='index'").fetchone()[0]=='REVIEW_PENDING'
+        assert db.execute('SELECT result FROM pending_review_attempts').fetchone()[0]=='waiting_new_evidence'

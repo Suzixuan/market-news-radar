@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Iterable
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from app.alerts.decision import AlertDecision, DecisionService
@@ -445,6 +446,20 @@ class AlertWorker:
             )
         ai_finished = self.clock()
         decision = outcome.decision
+        if (self.event_evidence_enabled and decision.action=='REVIEW_PENDING'
+                and decision.reason_if_not_pushed=='fact_gap:subject_action_object_or_stage_unresolved'):
+            filing=item.filing_type or (match[1] if (match:=re.search(r'\|\s*(424B5|425|8-K|FWP)\s*:',item.title,re.I)) else None)
+            if filing and not item.accession_number:
+                gap='filing_identity_and_content_unverified'
+            elif not item.raw_text:
+                gap='source_content_missing'
+            else:
+                gap='source_action_or_stage_unresolved'
+            probe=item.provider_metadata.get('mnr_content_probe',{})
+            if (isinstance(probe,dict) and probe.get('url')==item.url
+                    and probe.get('content_status')=='javascript_gate'):
+                gap+=':javascript_gate'
+            decision=decision.model_copy(update={'reason_if_not_pushed':'fact_gap:'+gap})
         if self.recap_guard_enabled:
             try:
                 from app.alerts.discovery import apply_recap_guard
@@ -607,6 +622,19 @@ class AlertWorker:
                 last_checked=article_id
                 continue
             assessment=self._assess_rules(item)
+            linked=self._exact_official_evidence(item,assessment)
+            if linked is not None:
+                fingerprint=hashlib.sha256(('exact_official:'+linked.id+':'+linked.content_version()).encode()).hexdigest()
+                last_checked=article_id
+                if self.store.claim_pending_review(item,fingerprint):
+                    self.store.finish_pending_review(item,fingerprint,result='resolved_by_evidence',
+                        reason=json.dumps(dict(evidence_id=linked.id,evidence_content_version=linked.content_version(),accession=linked.accession_number,
+                            resolution='exact_original_already_processed_not_a_delivery_receipt',
+                            next_trigger='new_article_version'),ensure_ascii=False))
+                    count+=1
+                    if count>=3:
+                        break
+                continue
             if not assessment.is_critical:
                 last_checked=article_id
                 continue
@@ -655,6 +683,31 @@ class AlertWorker:
         if last_checked is not None:
             self.store.advance_pending_review_cursor(last_checked)
         return count
+
+    def _exact_official_evidence(self, item: NewsItem, assessment: RuleAssessment) -> NewsItem | None:
+        """Resolve an index only with exact document identity, never ticker/form/date."""
+        accession=item.accession_number or ''
+        if not re.fullmatch(r'\d{10}-\d{2}-\d{6}',accession):
+            return None
+        form=item.filing_type or (match[1].upper() if (match:=re.search(r'\|\s*(424B5|425|FWP)\s*:',item.title,re.I)) else '')
+        if item.raw_text or form not in {'424B5','425','FWP'}:
+            return None  # An index is not a completed review of every 8-K claim.
+        from app.alerts.breaking_evidence import extract_event,actor_symbols
+        context=self.policy.rules.watchlist.symbol_details
+        for other in self._local_evidence(item):
+            url=urlsplit(other.url or '')
+            if (other.accession_number!=accession or other.filing_type!=form or other.official_source is not True
+                    or url.scheme!='https' or url.hostname!='www.sec.gov'
+                    or not re.match(r'^/Archives/edgar/data/\d+/'+accession.replace('-','')+r'/',url.path)):
+                continue
+            fact=extract_event(other)
+            if not fact or not fact.eligible or not set(assessment.candidate_symbols).intersection(actor_symbols(fact,context)):
+                continue
+            with self.store.connect() as db:
+                state=db.execute('SELECT content_version,decision_action FROM article_state WHERE article_id=?',(other.id,)).fetchone()
+            if state and state['content_version']==other.content_version() and state['decision_action'] in {'BREAKING','MATERIAL_UPDATE','SILENT'}:
+                return other
+        return None
 
     def _known_later_stage(self, item: NewsItem) -> str | None:
         from app.alerts.breaking_evidence import extract_event

@@ -1,5 +1,12 @@
 # Market News Radar — HANDOFF
 
+## 2026-11-11 待核闭环候选与真实正文失败（当前）
+
+- 另获批8次Moomoo公开页HTTP已用完：8次200均为JavaScript门页，正文0、原件身份0；没有执行JS、重试或跟随链接，不能宣称补查成功。
+- 修复原worker/store的精确原件索引复核：accession+表格类型+SEC路径+主体+已处理版本均匹配才审计resolved，事务复核双方版本；不创建历史outbox、不改UNKNOWN。无身份不合并，8-K不自动完成全文件。
+- 真实QCOM原标题无accession，依旧待核；前轮官方定价更新不等于该标题已完成核实。新旧160条均1通知/重扫0，首条正文一致；140项相关验证通过，不能据此判整体通过。
+- 本轮没有真实发送/生产修改/收费AI。证据在special-audit-continued/pending-followup；正文与待核详情见EVENT_VALUE_PRODUCT_REVIEW_2026-11-11.md。下一步依赖可访问原件及明确权限；没有新开工程阶段或绕过来源限制。
+
 ## 2026-11-11 有限来源验收交付（候选未部署，整体未通过）
 
 - 源码D:\MarketNewsRadar\source；原件与回放D:\MNR-Recovery-20261110\special-audit-continued\authorized-live-probe-20261111。REQUEST_LEDGER.json记录8次真实Moomoo、4次SEC，均已耗尽，不得追加请求。没有收费AI/真实Telegram/生产写入/证券账户操作。
