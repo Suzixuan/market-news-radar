@@ -719,7 +719,7 @@ class WatchlistNewsSyncService:
                     window_until = until
                     recent_only = True
                     self._recovery_gap(role,[symbol],since,until,'keyword_search_not_complete_history')
-                if self.cursor_store is not None and role == ROLE_NEWS_SUPPLEMENT:
+                if self.cursor_store is not None and role in {ROLE_NEWS_SUPPLEMENT,ROLE_NEWS_SEC}:
                     cursor = self._cursor_success.get((role, symbol))
                     behind = ((cursor is None and (role,symbol) in self._cursor_attempt)
                               or (cursor is not None and until - cursor > timedelta(hours=1)))
@@ -746,7 +746,7 @@ class WatchlistNewsSyncService:
                 except Exception as exc:
                     coverage_errors.append(exc)
                     rows, checked_at = [], None
-                if (self.cursor_store is not None and role == ROLE_NEWS_SUPPLEMENT
+                if (self.cursor_store is not None and role in {ROLE_NEWS_SUPPLEMENT,ROLE_NEWS_SEC}
                         and checked_at is not None and (recent_only or len(rows)>=max_items)):
                     recent_only = True
                     self._start_recovery(role,provider,[([symbol],historical_since,historical_until)],max_items)

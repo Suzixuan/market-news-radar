@@ -18,6 +18,7 @@ from app.providers.news_factory import build_search_provider, build_supplement_p
 from app.providers.moomoo_news import MoomooSymbolNewsProvider
 from app.providers.sec_edgar import SecEdgarNewsProvider
 from app.services.news_limiter import SlidingWindowRateLimiter
+from app.services.news_cursor_store import NewsCursorStore
 from app.services.provider_status import (
     ROLE_NEWS_PRIMARY,
     ROLE_NEWS_SUPPLEMENT,
@@ -162,5 +163,7 @@ def build_headless_sync(settings: Settings) -> tuple[WatchlistNewsSyncService, P
         registry=registry,
         hub=None,
         session_resolver=None,
+        cursor_store=(NewsCursorStore(settings.collector_state_path)
+                      if settings.collector_state_path is not None and news_cfg.watchlist_sync_enabled else None),
     )
     return service, registry

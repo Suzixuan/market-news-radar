@@ -38,7 +38,7 @@ SEC_ARCHIVES_BASE_URL = "https://www.sec.gov/Archives"
 DEFAULT_CACHE_TTL_SECONDS = 24 * 60 * 60
 DEFAULT_MIN_REQUEST_INTERVAL_SECONDS = 0.2
 _ACCESSION_RE = re.compile(r"^(?P<cik>\d{10})-?(?P<year>\d{2})-?(?P<sequence>\d{6})$")
-_FORM_PREFIXES = ("8-K", "10-Q", "10-K", "6-K", "20-F", "S-3", "424B", "DEF 14A")
+_FORM_PREFIXES = ("8-K", "10-Q", "10-K", "6-K", "20-F", "S-3", "424B", "425", "FWP", "DEF 14A")
 
 
 class SecEdgarTickerCache:
@@ -261,6 +261,11 @@ class SecEdgarNewsProvider(SymbolNewsProvider, NewsProvider):
                 )
                 continue
             try:
+                tickers=payload.get('tickers') if isinstance(payload, Mapping) else None
+                if (not isinstance(payload, Mapping) or _normalise_cik(payload.get('cik'))!=cik
+                        or not isinstance(tickers,list) or not all(isinstance(value,str) for value in tickers)
+                        or not set(related_symbols).issubset(set(tickers))):
+                    raise NewsProviderError('SEC EDGAR submissions issuer identity mismatch',reason_code=REASON_PROVIDER_ERROR)
                 rows = _recent_rows(payload)
             except NewsProviderError as exc:
                 failures.append(exc)
@@ -646,12 +651,8 @@ def _news_item_from_row(
     accession = _canonical_accession(row.get("accessionNumber"))
     if accession is None:
         return None
-    if accession[:10] != cik:
-        logger.warning(
-            "SEC EDGAR ticker/CIK mismatch ticker=%s cik=%s source=submissions at=%s",
-            ",".join(related_symbols), cik, fetched_at_utc.isoformat(),
-        )
-        return None
+    # The accession prefix identifies the submitter, which may be a filing
+    # agent. Issuer identity is checked on the requested submissions payload.
     published_raw = row.get("acceptanceDateTime")
     published = _parse_datetime(published_raw)
     if published is None:
@@ -685,6 +686,9 @@ def _news_item_from_row(
         accession_number=accession,
         provider_metadata={
             "cik": cik,
+            "accession_submitter_cik": accession[:10],
+            "issuer_identity_verified": True,
+            "published_time_basis": "sec_acceptance",
             "form": form,
             "item_codes": items,
             "filing_event_type": event_type,

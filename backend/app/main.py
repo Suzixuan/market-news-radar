@@ -51,6 +51,7 @@ from app.providers.news_factory import (
 )
 from app.providers.news_base import SymbolNewsProvider
 from app.providers.moomoo_news import MoomooSymbolNewsProvider
+from app.providers.sec_edgar import SecEdgarNewsProvider
 from app.services.hub import WsHub
 from app.services.incident_service import IncidentService
 from app.services.news_investigator import InvestigationService
@@ -62,6 +63,7 @@ from app.services.provider_status import (
     ROLE_NEWS_PRIMARY,
     ROLE_NEWS_SUPPLEMENT,
     ROLE_NEWS_MOOMOO,
+    ROLE_NEWS_SEC,
     ROLE_QUOTE,
     ProviderStatusRegistry,
 )
@@ -221,6 +223,16 @@ def create_app(
                 limiter=moomoo_limiter)
             registry.register(ROLE_NEWS_MOOMOO,'moomoo',selected=True,configured=True,
                 stale_after_seconds=float(news_cfg.alpaca_interval_seconds)*multiplier)
+        if cfg.sec_edgar_enabled and news_cfg.watchlist_sync_enabled:
+            extras[ROLE_NEWS_SEC] = SecEdgarNewsProvider(
+                contact_email=cfg.sec_contact_email,
+                cache_path=cfg.database_path.parent / 'sec-company-tickers.json',
+                timeout_seconds=news_cfg.provider_timeout_seconds,
+                response_max_bytes=news_cfg.response_max_bytes,
+            )
+            registry.register(ROLE_NEWS_SEC,'sec_edgar',selected=True,
+                              configured=extras[ROLE_NEWS_SEC].configured,
+                              stale_after_seconds=float(news_cfg.alpaca_interval_seconds)*multiplier)
         sync_service = WatchlistNewsSyncService(
             config=news_cfg,
             mode=mode,

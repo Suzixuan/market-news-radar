@@ -1,5 +1,33 @@
 # 事件最新状态专项｜真实来源及隔离前后对照（2026-11-11）
 
+## 最新：正式SEC采集链的误拒绝与入口缺口已修（候选未部署）
+
+此前探针证明“能读取官方原件”，不等于正式Provider能取得这些事件。本轮把两条路径分开检查并复现：
+
+- 冻结生产runtime中的sec_edgar.py与修复前源码逐字一致；它错误要求accession提交者CIK等于公司CIK，真实QCOM 0001104659-26-125254因代理提交被拒。MRVL三份425先被“不支持该表格”过滤；不能把两个原因混成一个。
+- 修复后从请求的公司CIK、响应顶层CIK及ticker集合核对主体，accession只保留格式与来源归属校验，允许合法申报代理。425/FWP仅作为元数据索引保留，不自动升级重大事件。
+- 正式已核SEC元数据在原Rules中进入非critical候选，等待具体原文，不再因为通用标题“SEC 424B5 filing”看不见公司名就丢成无关新闻。此路仍不能单凭申报类型通知。
+- Cloud/FastAPI此前未接已有SEC开关，本次补入原extras；headless补传既有NewsCursorStore。保留现有角色、限流、独立成功检查点及关闭默认值，没有新建采集器。
+- SEC旧cursor现复用原latest peek和后台有界补采：先取当前结果，旧历史窗异步处理；受控测试让历史任务实际挂起，第二轮新条目仍先入库，历史成功点不被recent成功冒充推进。此项是fixture验证，不是Windows真实重启验收。
+
+### 实际输入及出站对照
+
+同一批已保存真实submissions经原Provider和本地MockTransport运行，QCOM/MRVL原先丢失的申报现能进入原NewsRepository。独立较宽日期窗为QCOM 0→3、MRVL 0→3、CRWV 1→1；这些都是索引，不是7条重大事件。
+
+另一个当日窗口端到端回放得到5个索引：元数据扫描新增outbox0；补入已取得QCOM原件后新增1条定价更新，并将精确SEC索引审计resolved、置SILENT；再补入CRWV原件新增1条指引通知；重扫0。原有QCOM启动通知是基线，不计入新增2条。原Moomoo缺accession标题仍不强行合并。
+
+### 必须保留的边界
+
+- 已有catchup/pilot_sources.SourceClient和research_completion.question_passages可取原件/按问题摘录，但属于离线研究入口，未接入alerts/Provider；旧授权scope与30秒/3MB默认边界也不等于本轮8秒/2MB授权。本轮仅只读确认，没有启用或改造研究流程；后续应优先复用工具，不能再据Provider无正文方法就宣称全库没有相关底座。
+- **现有Provider本来只读取JSON元数据，raw_text固定为空，没有原件/exhibit下载方法。** 2000字截断是后续摘录的另一层问题，不能把正文长期0全部归因于截断或AI关闭。
+- 本轮真实原件仍来自已授权取得的文件补入，不证明已自主补查、已在线运行或真实手机送达。恢复后的.env/最新三库与发送账本仍缺，不能断言删除前SEC开关开着或关闭。
+- 全部新增验证0真实HTTP、0付费AI、0真实发送、0生产配置/任务修改、不push。最后一批SEC授权仍为已用6/8，本轮没有消费余下2次。
+- 同名公司/ETF等普通候选的分类不足仍保留，未通过扩大过滤或把它们误发来制造通知数量。
+
+源码变更限既有sec_edgar、main/headless构建入口、watchlist_sync两处角色条件、rules元数据候选入口及对应回归。172项相关验证通过，含原发送/UNKNOWN/正文及公平调度检查；单独独立审核见POST_FIX_REVIEW.md。当前不部署；回滚候选可回到父提交aaa0b0c，无本次新增schema迁移。不能切回已删除C盘路径或用旧账本重发。
+
+证据：D:/MNR-Recovery-20261110/special-audit-continued/existing-sec-audit。AUDIT.md、PROVIDER_REPLAY.json与AFTER、pipeline-after/RESULT.json、TELEGRAM_PREVIEWS.md、FINAL_TESTS_LATEST_FIRST.xml。
+
 ## 最新：SEC原件使CRWV真实重大漏判转为可通知（未部署）
 
 本批最多8次授权实际使用6次：公司索引1、公司submissions3、CRWV的8-K和EX99.1各1；剩余2次未用，没有读取无关文件凑样本。全部只读，费用/付费AI/真实发送/生产写入均0。

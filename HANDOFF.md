@@ -1,5 +1,13 @@
 # Market News Radar — HANDOFF
 
+## 2026-11-11 正式SEC入口与身份误拒绝修复（当前，未部署）
+
+- 已证实原生产runtime的Provider误要求accession提交者CIK=公司CIK，拒绝合法QCOM代理申报；MRVL425还被表格白名单过滤。现改为顶层公司CIK/ticker核对，保留metadata-only候选，不据文件类型通知。
+- main接已有SEC开关；headless传已有持久cursor；SEC复用latest peek/后台有界补采，旧窗挂起不阻塞新条目。默认开关未改变，未迁移任务/恢复发送。
+- 保存的真实响应经原Provider/Repository与worker回放：当日5索引0通知；已取QCOM、CRWV原件各1条模拟通知，QCOM精确SEC索引结束待核；重扫0。独立宽窗7条是索引，不是7条重大通知。172相关验证通过。
+- 已有catchup/pilot_sources.SourceClient、research_completion.question_passages，属离线旧授权入口，未接live，勿重建同类工具；30秒/3MB旧边界不符合本轮8秒/2MB。
+- Provider仍无正文/exhibit获取方法；不能称自主补查或生产已恢复。原Moomoo缺accession标题、同名噪声分类、最新账本/凭据恢复仍未完成。0新增HTTP/收费AI/实发/部署，最后一批官方请求仍6/8。证据existing-sec-audit与主产品对照。
+
 ## 2026-11-11 SEC实样新增修复（当前，未部署）
 
 - 本批最多8次官方读取实际6次，取得CRWV 11/10的8-K及EX99.1；2次未用，不凑无关申报。NVDA/TSLA相关媒体候选仍未核实。

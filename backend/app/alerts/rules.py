@@ -198,6 +198,12 @@ class UrgentRuleEngine:
 
     def assess(self, item: NewsItem) -> RuleAssessment:
         from app.alerts.breaking_evidence import extract_event, actor_symbols
+        if (item.provider=='sec_edgar' and item.official_source is True
+                and item.provider_metadata.get('issuer_identity_verified') is True
+                and item.provider_metadata.get('evidence_level')=='metadata_only'
+                and not item.raw_text):
+            return RuleAssessment(tuple(symbol for symbol in item.related_symbols
+                                         if symbol in self.watchlist.all_symbols()))
         fact = extract_event(item)
         if fact and fact.eligible:
             actors = actor_symbols(fact, self.watchlist.symbol_details)
