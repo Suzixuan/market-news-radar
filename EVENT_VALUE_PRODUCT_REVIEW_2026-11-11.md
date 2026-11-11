@@ -1,5 +1,9 @@
 # 事件最新状态专项｜真实来源及隔离前后对照（2026-11-11）
 
+## 2026-11-12 专项交付收口
+
+原任务书12类对抗、6项验收、10项交付已由当前源码和实际证据逐项复核，本轮源码与隔离专项交付完成。最终入口：D:/MNR-Recovery-20261110/special-audit-continued/human-review-fix/FINAL_DELIVERY.md；机器结果FINAL_ACCEPTANCE.json，独立审计FINAL_INDEPENDENT_COMPLETION_AUDIT.md。真人固定7例：无条件正例2/2可通知，条件LRCX不入召回分母；负例4个均无通知，其中2个内部主体分类仍失败。正文模块已按反馈窄改，兼容证明为14/15历史正文逐字一致、LRCX仅来源lead，不能沿用整文件未改说法。sender/guard仍未改变。0新增请求/AI/真实发送/部署；不宣称全类型召回、生产恢复或真实API时效通过，停止扩大工程。
+
 ## 2026-11-12 真人审定后的指定事实补正
 
 最新本地代码6da7e27，未部署。真人标签1、2正样本，3条件正样本，4—7不通知；6、7主体分类缺陷保留。QCOM/CRWV指定遗漏事实已由已存原件投影和原提取路径补齐；完整前后正文、限定覆盖与回滚证据：D:/MNR-Recovery-20261110/special-audit-continued/human-review-fix/BEFORE_AFTER.md 和 CANDIDATE_RECEIPT.json。180相关验证通过，0新增请求/收费AI/真实发送/上线；不据固定集指定事实修复宣称全产品验收通过。下方历史“缺真人标签”和正文示例已由本节取代，冻结原件仍保留。

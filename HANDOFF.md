@@ -1,5 +1,9 @@
 # Market News Radar — HANDOFF
 
+## 2026-11-12 专项交付收口
+
+原任务书12类对抗、6项验收、10项交付已由当前源码和实际证据逐项复核，本轮源码与隔离专项交付完成。最终入口：D:/MNR-Recovery-20261110/special-audit-continued/human-review-fix/FINAL_DELIVERY.md；机器结果FINAL_ACCEPTANCE.json，独立审计FINAL_INDEPENDENT_COMPLETION_AUDIT.md。真人固定7例：无条件正例2/2可通知，条件LRCX不入召回分母；负例4个均无通知，其中2个内部主体分类仍失败。正文模块已按反馈窄改，兼容证明为14/15历史正文逐字一致、LRCX仅来源lead，不能沿用整文件未改说法。sender/guard仍未改变。0新增请求/AI/真实发送/部署；不宣称全类型召回、生产恢复或真实API时效通过，停止扩大工程。
+
 ## 2026-11-12 人工标签与已知事实遗漏整改（当前，未部署）
 
 - 已收到用户真人审定：1 QCOM、2 CRWV为正样本；3 LRCX为条件正样本，不计为成功发现漏报；4—7不通知。6、7内部主体误关联仍未修复，不能因未发送判通过。
