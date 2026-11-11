@@ -45,6 +45,7 @@ class EventFact:
     reason: str = ""
     provider_received_at: str | None = None
     source_updated_at: str | None = None
+    details: tuple[dict, ...] = ()
 
     def audit(self) -> dict:
         return {"contract": VERSION, **asdict(self)}
@@ -137,13 +138,13 @@ def extract_event(item: NewsItem) -> EventFact | None:
                 provider_received_at=item.provider_received_at_utc.isoformat() if item.provider_received_at_utc else None,
                 source_updated_at=item.source_updated_at_utc.isoformat() if item.source_updated_at_utc else None)
 
-    def fact(kind, actors, action, stage, quote, headline, impact, watch, *, amount=(), importance="", eligible=True, reason="", field="raw_text"):
+    def fact(kind, actors, action, stage, quote, headline, impact, watch, *, amount=(), importance="", eligible=True, reason="", field="raw_text", details=()):
         return EventFact(kind=kind, actors=tuple(actors), action=action, stage=stage,
                          money=tuple(amount), quote=quote, evidence_field=field,
                          share_counts=tuple(re.findall(r"\b[\d,.]+\s*(?:million\s+)?(?:series A\s+)?depositary shares", quote, re.I)),
                          par_values=tuple(re.findall(r"par value\s+\$[\d.]+\s+per share", quote, re.I)),
                          importance=importance, headline=headline, impact=impact, watch=watch,
-                         eligible=eligible, reason=reason, **base)
+                         eligible=eligible, reason=reason, details=tuple(details), **base)
 
     # Specific translated wire headlines can contain a complete reported fact.
     wire_headline = (item.provider == 'moomoo' and item.source in {'MT Newswires', 'Benzinga', '道琼斯'}
@@ -526,6 +527,13 @@ def evidence_analysis(fact: EventFact, *, item: NewsItem | None = None) -> str:
         return (f'{money_zh(fact.money[0])}是被取消的合同规模，取消改变了原合作安排的可执行性；'
                 '合同总额不能直接当作当季收入损失或已确认收入冲回。')
     if fact.kind == 'issuer_offering' and fact.stage == 'priced' and '债券发行' in fact.headline:
+        disclosed={d['key']:d['value'] for d in fact.details}
+        if 'planned_debt_repayment' in disclosed:
+            net=f'预计净募集资金约{disclosed["net_proceeds"]}；' if 'net_proceeds' in disclosed else ''
+            return (f'大白话：这次是债券定价更新，还没证明资金到账。{net}'
+                    f'其中{disclosed["planned_debt_repayment"]}拟用于置换已披露的到期旧债，其余用于一般公司用途，不能把全部发行额算成净增负债。'
+                    f'\n\n潜在影响（推断）：旧债票息{disclosed["old_debt_coupon_pct"]}%，新债票息区间见上文；'
+                    '若新债替换成本更低的旧债，相应部分的利息负担可能提高。实际利息增量仍取决于偿债时间、各期规模和资金使用。')
         coupon=re.search(r'fixed coupons from (\d+(?:\.\d+)?)% to (\d+(?:\.\d+)?)%',item.raw_text or '',re.I) if item else None
         terms=f'正文列示固定票息{coupon[1]}%—{coupon[2]}%；不能把该区间当作所有部分的统一融资成本。' if coupon else ''
         return ('发行从计划推进到定价阶段，但定价不等于资金到账。'+terms+
@@ -596,6 +604,13 @@ def evidence_analysis(fact: EventFact, *, item: NewsItem | None = None) -> str:
         return ('这是面向未来期间的经营指引区间，不是已实现的季度利润；区间越宽，公司自身对结果的不确定性越大。'
                 '没有旧指引对照时不能称为上调或下调，也不能据此推算股价方向。')
     if fact.kind == 'guidance_revision':
+        disclosed={d['key']:d['value'] for d in fact.details}
+        if ({'adjusted_operating_income_low','adjusted_operating_income_midpoint_increase_pct','interest_expense_low','customer_prepayments_deposits'} <= disclosed.keys()
+                and '上调' in fact.action and '下限提高' in fact.headline):
+            return ('大白话：公司提高了收入和调整后营业利润预期，也把资本开支下限往上抬；增长预期增强，同时需要更多前期投入。'
+                    '调整后营业利润不等于净利润，季度利息预期与全年营业利润指引的期间、口径不同，不能直接相减。'
+                    '\n\n潜在影响（推断）：预计的客户预付款和押金若按期收到，有助于支撑资金安排；这不是已经到账的现金，也不能直接当作收入。'
+                    '较高的利息费用预期说明融资负担仍需跟踪，不能只凭收入上修就判断财务压力减轻。')
         direction = '上修' if '上调' in fact.headline else '下修' if '下调' in fact.headline else None
         if direction:
             return (f'本条增量是管理层{direction}对未来期间的经营预期，区别于只披露已经实现的季度收入。'
@@ -751,6 +766,8 @@ def render_notice(item: NewsItem, decision: AlertDecision) -> str:
     lag = ((item.persisted_at_utc or item.fetched_at_utc) - item.published_at_utc).total_seconds()
     timing = "\n延迟发现／补采：此为较早发布的消息。" if lag > 900 else "\n来源时间晚于系统时钟，需核对时间。" if lag < 0 else ""
     if lag > 900:
+        if fact.kind == 'guidance_revision' and fact.details:
+            label = '重要更新'
         icon, label = '🟠', label + '（延迟发现）'
     if item.provider_metadata.get("mnr_collection_mode") in {"startup_catchup", "historical_backfill"}:
         icon = "🟠"
@@ -766,6 +783,13 @@ def render_notice(item: NewsItem, decision: AlertDecision) -> str:
         if item.provider_metadata.get('mnr_collection_mode') not in {'startup_catchup','historical_backfill'}:
             timing = ''
     lead = fact.headline if fact.headline.startswith(item.source+'转述') else f"据{item.source}报道，{fact.headline.removeprefix('媒体报道：')}"
+    if item.official_source is True and urlsplit(item.url or '').hostname == 'www.sec.gov':
+        lead = '根据公司向SEC提交的文件，' + fact.headline.removeprefix('媒体报道：')
+    elif (fact.kind == 'buyback_authorization' and item.official_source is not True
+          and item.source.casefold() == 'fiscal.ai'
+          and urlsplit(item.url or '').hostname == 'www.prnewswire.com'):
+        # The recovered feed label is not the linked release's publisher.
+        lead = '原摘要披露：' + fact.headline.removeprefix('媒体报道：')
     # Parser cautions (impact/watch) are internal rationale, not researched
     # company-specific analysis. Do not turn them into mandatory phone prose.
     prefix = '' if checked.why_it_matters_zh.startswith('大白话：') else '简析：'
@@ -773,7 +797,9 @@ def render_notice(item: NewsItem, decision: AlertDecision) -> str:
     acquisition, offline = _acquisition_context(item)
     if offline:
         timing = '\n关机期间的重要更新：恢复采集后补获，并非刚刚发生。'
-    return f"{icon} {symbols}｜{label}\n\n{lead}{analysis}\n\n{time_label}：{day}{zone_label}{acquisition}{timing}\n来源：{item.url}"
+    dated = next((d['value'] for d in fact.details if d['key']=='document_date'),None)
+    document_time = f'文件落款日期：{dated}（具体定价时刻未知）\n' if dated else ''
+    return f"{icon} {symbols}｜{label}\n\n{lead}{analysis}\n\n{document_time}{time_label}：{day}{zone_label}{acquisition}{timing}\n来源：{item.url}"
 
 
 def queued_message_error(item: NewsItem, decision: AlertDecision, message: str) -> str | None:

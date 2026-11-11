@@ -518,6 +518,11 @@ def event_atoms(fact) -> frozenset[str]:
             atoms.update(('capex_low:'+money_zh(capex['low']),'capex_high:'+money_zh(capex['high'])))
     else:
         atoms.add('bound_claim:'+re.sub(r'\s+',' ',fact.headline).casefold())
+    # Source-bound supplemental terms can change an event without changing its
+    # principal amount. Missing terms in a shorter reprint are not new facts.
+    atoms.update('detail:'+d['key']+':'+d['period']+':'+d['stage']+':'+
+                 (format(Decimal(d['value']).normalize(),'f') if d['key'].endswith('_pct') else d['value'])
+                 for d in fact.details if d['key'] != 'document_date')
     return frozenset(atoms)
 
 

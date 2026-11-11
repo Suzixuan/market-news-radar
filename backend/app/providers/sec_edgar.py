@@ -41,6 +41,52 @@ _ACCESSION_RE = re.compile(r"^(?P<cik>\d{10})-?(?P<year>\d{2})-?(?P<sequence>\d{
 _FORM_PREFIXES = ("8-K", "10-Q", "10-K", "6-K", "20-F", "S-3", "424B", "425", "FWP", "DEF 14A")
 
 
+def select_official_fact_passages(text: str, filing_type: str, *, max_chars: int = 2000) -> dict:
+    """Project already acquired text before NewsItem's cap; never fetch a document.
+
+    Offsets refer to the unmodified extracted text, not the HTML bytes. Missing
+    fields and an over-budget projection remain explicit, never silently clipped.
+    """
+    passages = []
+    missing = []
+
+    def take(field, pattern, *, many=False):
+        matches = list(re.finditer(pattern, text, re.M | re.S))
+        if not matches:
+            missing.append(field)
+        for match in matches if many else matches[:1]:
+            value = match[0]
+            # PDF-style page labels are not part of the issuer's sentence.
+            value = re.sub(r'^S-\d+\s*\n|^Table of Contents[^\n]*\n', '', value, flags=re.M)
+            value = value.replace('\u200b', '')
+            value = re.sub(r'[^\S\n]+', ' ', value)
+            value = re.sub(r'\n+', '\n', value).strip()
+            passages.append(dict(field=field, start=match.start(), end=match.end(), text=value))
+
+    if filing_type == '424B5':
+        take('issuer_and_principal', r'^\$[\d,]+\n[^\n]+\n(?:\$[\d,]+ [\d.]+% Notes due 20\d{2}\n?)+')
+        take('issuer_action', r'We are offering')
+        take('price_header', r'Price to\s*\npublic[^\n]*')
+        take('public_prices', r'Per\s+20\d{2}\s+Note[\s\u200b]*\d+(?:\.\d+)?%', many=True)
+        take('expected_settlement', r'Delivery of the notes is expected[^\n]+\.')
+        take('document_date', r'Prospectus Supplement Dated [A-Z][a-z]+ \d{1,2}, 20\d{2}')
+        take('net_proceeds_and_use', r'We estimate that the net proceeds of this offering,.*?See [“\"]Use of Proceeds[”\"][^\n]*\.')
+        if re.search(r'\bsubject to completion\b', text, re.I):
+            take('preliminary_qualifier', r'(?i:subject to completion)')
+    elif filing_type == 'EX-99.1':
+        take('issuer_intro', r'^[^\n]+ Reports[^\n]+\n.*?today reported financial results[^\n]*\.')
+        take('expected_customer_funding', r'Our growth is supported by[^\n]*?customer prepayments and deposits expected in the next three months alone\.')
+        take('business_outlook', r'^Business Outlook[^\n]*\n(?:We[^\n]*\n)+(?:Finally,[^\n]*\.)?')
+    else:
+        raise ValueError('unsupported_official_passage_projection')
+    raw_text = '\n[…]\n'.join(p['text'] for p in passages)
+    within_limit = len(raw_text) <= max_chars
+    return dict(raw_text=raw_text if within_limit else None, passages=passages,
+                missing_fields=missing, within_limit=within_limit,
+                selected_chars=len(raw_text), scope='pricing/use or outlook/funding fields only',
+                normalization='page labels and zero-width characters removed; whitespace normalized')
+
+
 class SecEdgarTickerCache:
     """可选的本地 ticker→CIK 缓存；默认不创建任何文件。"""
 

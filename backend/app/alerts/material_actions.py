@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 from decimal import Decimal
+from datetime import datetime
 from urllib.parse import urlsplit
 
 NAME = r"[A-Z][\w&-]*(?:\s+(?:(?:of|the)\s+)?[A-Z][\w&-]*)*"
@@ -81,6 +82,20 @@ def extract_material_action(item, fact, money_zh):
                             '年度指引区间数字不一致。','','',eligible=False,reason='guidance_range_numbers_invalid')
             direction='上调' if revised['verb']=='raising' else '下调'
             details=f'{issuer}{direction}{revised["year"]}年营收指引至{low}—{high}。'
+            facts=[]
+            def record(key, value, period, stage, quote):
+                facts.append(dict(key=key,value=value,period=period,stage=stage,quote=quote))
+            profit=re.search(rf'We are also (?P<verb>raising|lowering) our full[ -]year (?P<year>20\d{{2}}) adjusted operating income\d* guidance to a range of (?P<low>{AMOUNT}) to (?P<high>{AMOUNT}), representing a (?P<change>\d+(?:\.\d+)?)% (?P<direction>increase|decrease) at the midpoint compared with our prior guidance',section)
+            if profit and profit['year']==revised['year']:
+                if not (0<value(profit['low'])<=value(profit['high'])) or ((profit['verb']=='raising') != (profit['direction']=='increase')):
+                    return fact('guidance_revision',(('issuer',issuer),),'指引数字需复核','company_guidance',body,
+                                details,'','',eligible=False,reason='profit_guidance_numbers_or_direction_invalid')
+                profit_direction='上调' if profit['verb']=='raising' else '下调'
+                details+=(f'调整后营业利润指引{profit_direction}至{money_zh(profit["low"])}—{money_zh(profit["high"])}，'
+                          f'中值较此前{profit_direction}{profit["change"]}%。')
+                for bound in ('low','high'):
+                    record('adjusted_operating_income_'+bound,money_zh(profit[bound]),'FY'+profit['year'],'guidance',profit[0])
+                record('adjusted_operating_income_midpoint_'+profit['direction']+'_pct',profit['change'],'FY'+profit['year'],'guidance',profit[0])
             capex=re.search(rf'We now expect full year (?P<year>20\d{{2}}) capital expenditures of (?P<low>{AMOUNT}) to (?P<high>{AMOUNT}), raising the low end of our prior guidance range of (?P<old_low>{AMOUNT}) to (?P<old_high>{AMOUNT})',section)
             if capex and capex['year']==revised['year']:
                 new_low,new_high,old_low,old_high=(value(capex[k]) for k in ('low','high','old_low','old_high'))
@@ -89,10 +104,19 @@ def extract_material_action(item, fact, money_zh):
                                 details,'','',eligible=False,reason='guidance_direction_conflicts_with_numbers')
                 details+=(f'同时将资本开支指引由{money_zh(capex["old_low"])}—{money_zh(capex["old_high"])}'
                           f'调整为{money_zh(capex["low"])}—{money_zh(capex["high"])}；下限提高{new_low-old_low:f}亿美元，上限不变。')
+            interest=re.search(r'We expect interest expense for (?P<period>Q[1-4] 20\d{2}) in the range of \$(?P<low>\d+(?:\.\d+)?) to \$(?P<high>\d+(?:\.\d+)?) billion',section)
+            if interest and interest['period'].endswith(revised['year']) and 0<Decimal(interest['low'])<=Decimal(interest['high']):
+                details+=f'预计{interest["period"][-4:]}年第四季度利息费用{money_zh("$"+interest["low"]+" billion")}—{money_zh("$"+interest["high"]+" billion")}。' if interest['period'].startswith('Q4') else f'预计{interest["period"]}利息费用{money_zh("$"+interest["low"]+" billion")}—{money_zh("$"+interest["high"]+" billion")}。'
+                for bound in ('low','high'):
+                    record('interest_expense_'+bound,money_zh('$'+interest[bound]+' billion'),interest['period'],'expected',interest[0])
+            funding=re.search(rf'Our growth is supported by[^\n]*?approximately (?P<amount>{AMOUNT}) in customer prepayments and deposits expected in the next three months alone',body)
+            if funding:
+                details+=f'预计未来三个月获得约{money_zh(funding["amount"])}客户预付款及押金；并非已到账或已确认收入。'
+                record('customer_prepayments_deposits',money_zh(funding['amount']),'next_three_months','expected',funding[0])
             details+='以上都是未来经营预期，不是已经实现的收入或已经发生的全部支出。'
             return fact('guidance_revision',(('issuer',issuer),),direction+'全年营收指引','company_guidance',body,
                         details,'','',amount=(revised['low'],revised['high']),
-                        importance='官方附件发行人明确，Business Outlook中公司第一人称声明指引调整及区间')
+                        importance='官方附件发行人明确，Business Outlook中公司第一人称声明指引调整及区间',details=facts)
     if (item.official_source is True and item.filing_type=='424B5'
             and parsed_url.scheme=='https' and parsed_url.hostname=='www.sec.gov'
             and parsed_url.path.startswith('/Archives/edgar/data/')
@@ -111,9 +135,29 @@ def extract_material_action(item, fact, money_zh):
             literal=f'${scaled:f} billion'
             coupons=[Decimal(rate) for _,rate,_ in tranches]
             years=[int(year) for _,_,year in tranches]
+            terms=f'{issuer}公布{money_zh(literal)}债券发行定价条款，分{len(tranches)}部分，票息{min(coupons):f}%—{max(coupons):f}%，到期年份{min(years)}—{max(years)}；定价不等于完成交割。'
+            facts=[]
+            net=re.search(rf'We estimate that the net proceeds of this offering,[^\n]*?will be approximately (?P<amount>{AMOUNT})',body)
+            if net:
+                terms+=f'预计净募集资金约{money_zh(net["amount"])}。'
+                facts.append(dict(key='net_proceeds',value=money_zh(net['amount']),period='offering',stage='expected',quote=net[0]))
+            use=re.search(rf'We intend to use the net proceeds from this offering to repay all (?P<amount>{AMOUNT}) of our outstanding fixed-rate (?P<coupon>\d+(?:\.\d+)?)% notes due (?P<due>[A-Z][a-z]+ \d{{1,2}}, 20\d{{2}}).*?by their stated\s+maturity and the remainder for general corporate purposes',body,re.S)
+            if use:
+                due=datetime.strptime(use['due'],'%B %d, %Y').date()
+                terms+=(f'公司拟不晚于原定到期日偿还全部{money_zh(use["amount"])}旧债（票息{use["coupon"]}%，{due.isoformat()}到期），'
+                        '其余用于一般公司用途；偿债尚属计划。')
+                for key,value in (('planned_debt_repayment',money_zh(use['amount'])),('old_debt_coupon_pct',use['coupon']),('old_debt_maturity',due.isoformat()),('remaining_use','general_corporate_purposes')):
+                    facts.append(dict(key=key,value=value,period='by_stated_maturity',stage='planned',quote=use[0]))
+            settlement=re.search(r'Delivery of the notes is expected[^\n]*against payment on or about (?P<date>[A-Z][a-z]+ \d{1,2}, 20\d{2})',body)
+            if settlement:
+                date=datetime.strptime(settlement['date'],'%B %d, %Y').date().isoformat()
+                terms+=f'预计{date}前后交割。'
+                facts.append(dict(key='settlement_date',value=date,period='offering',stage='expected',quote=settlement[0]))
+            dated=re.search(r'Prospectus Supplement Dated (?P<date>[A-Z][a-z]+ \d{1,2}, 20\d{2})',body)
+            if dated:
+                facts.append(dict(key='document_date',value=datetime.strptime(dated['date'],'%B %d, %Y').date().isoformat(),period='document',stage='dated',quote=dated[0]))
             return fact('issuer_offering',(('issuer',issuer),),'披露债券定价条款','priced',body,
-                        f'{issuer}公布{money_zh(literal)}债券发行定价条款，分{len(tranches)}部分，票息{min(coupons):f}%—{max(coupons):f}%，到期年份{min(years)}—{max(years)}；定价不等于完成交割。','','',
-                        amount=(literal,),importance='SEC最终424B5封面主体、总额与各部分相加一致，固定票息/到期及公众价格表明确；无已交割证据')
+                        terms,'','',amount=(literal,),importance='SEC最终424B5封面主体、总额与各部分相加一致，固定票息/到期及公众价格表明确；无已交割证据',details=facts)
     if item.provider == 'wallstreetcn' and _article_source(item):
         chinese = extract_chinese_capital_action(item, fact, money_zh)
         if chinese is not None:
