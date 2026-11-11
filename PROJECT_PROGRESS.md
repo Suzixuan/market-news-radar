@@ -1,5 +1,12 @@
 # Market News Radar V1 — 项目进度
 
+## 2026-11-11 完成审计（当前）
+
+- 代码2a8fd80已封存，工作树无其他源码改动；本轮只做完成核对和标签来源纠正，无新增功能/请求/测试/发送。
+- 12类对抗、6项验收、10项交付范围见existing-sec-audit/FINAL_REQUIREMENT_AUDIT.md，统一指标在SCOPED_ACCEPTANCE_METRICS.json。生产/自主补查未完成是披露边界，不擅自扩大本轮为上线任务。
+- 尚缺任务第九节的真人标注。旧“人工/MANUAL”实际是Agent审阅，不能冒充真人金标准；已保留旧文件/hash并加LABEL_PROVENANCE_CLARIFICATION.json。USER_LABEL_REVIEW.md为7个具体待用户确认标签，未确认不标完成。
+- LRCX只证明真实摘录及既有解释路径不退化，原手机历史全文缺失；11个噪声待核非critical，不可称11个重大被卡。未知/失败及未覆盖EUR另列。
+
 ## 2026-11-11 正式SEC入口与身份误拒绝修复（当前，未部署）
 
 - 已证实原生产runtime的Provider误要求accession提交者CIK=公司CIK，拒绝合法QCOM代理申报；MRVL425还被表格白名单过滤。现改为顶层公司CIK/ticker核对，保留metadata-only候选，不据文件类型通知。
