@@ -466,3 +466,65 @@ def test_resolution_rechecks_evidence_version_atomically_before_closing_index(tm
     with store.connect() as db:
         assert db.execute("SELECT decision_action FROM article_state WHERE article_id='index'").fetchone()[0]=='REVIEW_PENDING'
         assert db.execute('SELECT result FROM pending_review_attempts').fetchone()[0]=='waiting_new_evidence'
+
+
+def official_guidance(key,*,low='3',high='4',year=2026,capex_low='37',minute=0):
+    body=(f'Beacon\nBusiness Outlook\nWe are raising our full year {year} revenue guidance to a range of ${low} billion to ${high} billion.\n'
+          f'We now expect full year {year} capital expenditures of ${capex_low} billion to $39 billion, '
+          'raising the low end of our prior guidance range of $35 billion to $39 billion.')
+    return news(key,body,title='Beacon reports financial results',minute=minute).model_copy(update={
+        'filing_type':'EX-99.1','company_name_evidence':'Beacon',
+        'url':f'https://www.sec.gov/Archives/edgar/data/123/000000012326000456/{key}.htm'})
+
+
+def test_official_first_person_guidance_binds_issuer_period_and_capex_change():
+    item=official_guidance('outlook')
+    fact=extract_event(item)
+    assert fact.eligible and fact.kind=='guidance_revision'
+    assert fact.actors==( ('issuer','Beacon'), ) and fact.stage=='company_guidance'
+    assert '30亿美元—40亿美元' in fact.headline
+    assert '下限提高20亿美元，上限不变' in fact.headline
+    assert '不是已经实现' in fact.headline
+    for changed in ({'official_source':False},{'url':'https://example.test/copy'},
+                    {'company_name_evidence':'OtherCo'},{'raw_text':item.raw_text.replace('We are raising','We may be raising')}):
+        result=extract_event(item.model_copy(update=changed))
+        assert not (result and result.eligible)
+    invalid=extract_event(official_guidance('invalid',low='5',high='4'))
+    assert invalid and not invalid.eligible
+
+
+def test_later_official_guidance_replaces_old_numbers_and_reprints_stay_silent(tmp_path):
+    worker,store,sender,base=setup_worker(tmp_path);worker.event_evidence_enabled=True
+    worker.clock=lambda:NOW+timedelta(hours=1);worker.market_daily_limit=None
+    store.establish_baseline([base])
+    first=official_guidance('first');upsert_news_items(worker.news_db_path,[first])
+    assert asyncio.run(worker.process_item(first))
+    later=official_guidance('later',low='4',high='5',minute=1)
+    upsert_news_items(worker.news_db_path,[later])
+    outcome=asyncio.run(worker.evaluate_item(later))
+    assert outcome.decision.action=='MATERIAL_UPDATE'
+    assert worker.persist_outcome(later,outcome)
+    reprint=later.model_copy(update={'id':'another-source','url':later.url+'?reprint=1'})
+    assert assess(reprint,[later],[later.id]).status=='duplicate'
+    assert assess(first,[later]).reason=='superseded_by_later_known_guidance'
+    with store.connect() as db:assert db.execute('SELECT count(*) FROM event_state').fetchone()[0]==1
+    assert sender.calls==[]
+
+
+def test_capex_only_increment_is_new_but_other_year_or_metric_is_not_same_event():
+    first=official_guidance('first');later=official_guidance('later',capex_low='38',minute=1)
+    assert assess(later,[first],[first.id]).status=='material_update'
+    assert not same_event(first,official_guidance('other-year',year=2027),CONTEXT)
+    capex=news('capex','Beacon raised its 2026 capital expenditure projection to $38 billion from $37 billion.')
+    assert not same_event(first,capex,CONTEXT)
+
+
+def test_official_revision_verb_cannot_contradict_known_company_range():
+    old=official_guidance('old')
+    inconsistent=official_guidance('new',low='4',high='5',minute=1)
+    inconsistent=inconsistent.model_copy(update={'raw_text':inconsistent.raw_text.replace('We are raising','We are lowering')})
+    assert assess(inconsistent,[old],[old.id]).reason=='guidance_direction_conflicts_with_prior_range'
+    assert assess(old,[inconsistent]).status=='review_pending'
+    actual_cut=official_guidance('cut',low='2',high='3',minute=1)
+    actual_cut=actual_cut.model_copy(update={'raw_text':actual_cut.raw_text.replace('We are raising','We are lowering')})
+    assert assess(actual_cut,[old],[old.id]).status=='material_update'

@@ -65,6 +65,34 @@ def extract_material_action(item, fact, money_zh):
     # ordinary media copy or infer settlement from a fixed coupon schedule.
     parsed_url=urlsplit(item.url or '')
     issuer=item.company_name_evidence or ''
+    outlook=re.search(r'^Business Outlook\s*\n(?P<section>.+)',body,re.M|re.S)
+    if (item.official_source is True and item.filing_type=='EX-99.1'
+            and parsed_url.scheme=='https' and parsed_url.hostname=='www.sec.gov'
+            and parsed_url.path.startswith('/Archives/edgar/data/')
+            and issuer and outlook and issuer in body[:outlook.start()]):
+        section=outlook['section']
+        revised=re.search(rf'\bWe are (?P<verb>raising|lowering) our full[ -]year (?P<year>20\d{{2}}) revenue guidance to a range of (?P<low>{AMOUNT}) to (?P<high>{AMOUNT})',section)
+        if revised:
+            low,high=map(money_zh,(revised['low'],revised['high']))
+            def value(amount):
+                return Decimal(re.search(r'\d+(?:\.\d+)?',money_zh(amount))[0])
+            if not 0<value(revised['low'])<=value(revised['high']):
+                return fact('guidance_revision',(('issuer',issuer),),'指引数字需复核','company_guidance',body,
+                            '年度指引区间数字不一致。','','',eligible=False,reason='guidance_range_numbers_invalid')
+            direction='上调' if revised['verb']=='raising' else '下调'
+            details=f'{issuer}{direction}{revised["year"]}年营收指引至{low}—{high}。'
+            capex=re.search(rf'We now expect full year (?P<year>20\d{{2}}) capital expenditures of (?P<low>{AMOUNT}) to (?P<high>{AMOUNT}), raising the low end of our prior guidance range of (?P<old_low>{AMOUNT}) to (?P<old_high>{AMOUNT})',section)
+            if capex and capex['year']==revised['year']:
+                new_low,new_high,old_low,old_high=(value(capex[k]) for k in ('low','high','old_low','old_high'))
+                if not (0<old_low<new_low<=new_high==old_high):
+                    return fact('guidance_revision',(('issuer',issuer),),'指引数字需复核','company_guidance',body,
+                                details,'','',eligible=False,reason='guidance_direction_conflicts_with_numbers')
+                details+=(f'同时将资本开支指引由{money_zh(capex["old_low"])}—{money_zh(capex["old_high"])}'
+                          f'调整为{money_zh(capex["low"])}—{money_zh(capex["high"])}；下限提高{new_low-old_low:f}亿美元，上限不变。')
+            details+='以上都是未来经营预期，不是已经实现的收入或已经发生的全部支出。'
+            return fact('guidance_revision',(('issuer',issuer),),direction+'全年营收指引','company_guidance',body,
+                        details,'','',amount=(revised['low'],revised['high']),
+                        importance='官方附件发行人明确，Business Outlook中公司第一人称声明指引调整及区间')
     if (item.official_source is True and item.filing_type=='424B5'
             and parsed_url.scheme=='https' and parsed_url.hostname=='www.sec.gov'
             and parsed_url.path.startswith('/Archives/edgar/data/')

@@ -403,6 +403,8 @@ def available_at(item: NewsItem) -> datetime:
 
 
 def event_family(fact) -> str:
+    if fact.kind in {'guidance_revision','guidance_range'}:
+        return 'annual_guidance'
     if fact.kind in {'issuer_offering', 'bond_offering_launch', 'financing_plan'}:
         return 'capital_offering'
     if fact.kind in {'product_production_exit', 'product_deposits_refund'}:
@@ -466,6 +468,8 @@ def _coupons(fact) -> set[str]:
 
 
 def event_branch(fact) -> str:
+    if event_family(fact)=='annual_guidance':
+        return 'annual_guidance'  # A change of publisher/confirmation is not a new financial period.
     if (fact.kind=='company_acquisition' and fact.stage=='reported_talks'
             and re.search(r'\b(?:reopening|resuming|restarting) (?:discussions|talks)\b',fact.quote,re.I)
             and re.search(r'\b(?:earlier|previous) (?:transaction|deal|agreement) (?:was |had been )?(?:unwound|terminated|cancelled)\b',fact.quote,re.I)):
@@ -506,9 +510,37 @@ def event_atoms(fact) -> frozenset[str]:
         atoms.update('term:'+v.casefold() for v in re.findall(r'\b(?:multi-year|\d+-year)\b',fact.quote,re.I))
     elif fact.kind=='buyback_authorization':
         atoms.add('instrument:preferred' if re.search(r'\bpreferred stock\b',fact.quote,re.I) else 'instrument:shares')
+    elif event_family(fact)=='annual_guidance':
+        if (scope:=_guidance_scope(fact)):
+            atoms.update(('guidance_year:'+scope[0],'guidance_metric:'+scope[1]))
+        capex=re.search(r'capital expenditures of (?P<low>\$[\d,.]+ (?:billion|million)) to (?P<high>\$[\d,.]+ (?:billion|million))',fact.quote,re.I)
+        if capex:
+            atoms.update(('capex_low:'+money_zh(capex['low']),'capex_high:'+money_zh(capex['high'])))
     else:
         atoms.add('bound_claim:'+re.sub(r'\s+',' ',fact.headline).casefold())
     return frozenset(atoms)
+
+
+def _guidance_scope(fact) -> tuple[str,str] | None:
+    years=set(re.findall(r'full[ -]year\s+(20\d{2})',fact.quote,re.I))
+    years.update(re.findall(r'\b(?:guided|raised|increased|lowered|reduced|cut)\s+(?:its\s+)?(20\d{2})\b',fact.quote,re.I))
+    metric=next((key for word,key in (('营收','revenue'),('资本开支','capex'),('EBITDA','ebitda')) if word in fact.headline),None)
+    return (next(iter(years)),metric) if len(years)==1 and metric else None
+
+
+def _guidance_direction_conflict(newer, older) -> bool:
+    from decimal import Decimal
+    from app.alerts.breaking_evidence import money_zh
+    def interval(fact):
+        if len(fact.money)!=2 or not (fact.kind=='guidance_range' or 'revenue guidance to a range of' in fact.quote):
+            return None
+        values=tuple(Decimal(money_zh(value).removesuffix('亿美元')) for value in fact.money)
+        return values if 0<values[0]<=values[1] else None
+    current,previous=interval(newer),interval(older)
+    if current is None or previous is None or current==previous:
+        return False
+    delta=sum(current)-sum(previous)
+    return ('上调' in newer.action and delta<=0) or ('下调' in newer.action and delta>=0)
 
 
 def same_event(left: NewsItem, right: NewsItem, context: dict) -> bool:
@@ -526,6 +558,8 @@ def same_event(left: NewsItem, right: NewsItem, context: dict) -> bool:
             {name for _,name in roles_a}=={name for _,name in roles_b})
         if not joint_reversal:
             return False
+    if event_family(a)=='annual_guidance':
+        return bool(_guidance_scope(a) and _guidance_scope(a)==_guidance_scope(b))
     if a.kind == b.kind == 'company_acquisition':
         return True  # Buyer AND target must match, not just one watchlist ticker.
     if event_family(a)=='capital_offering':
@@ -595,7 +629,24 @@ def compare_evidence(item: NewsItem, others: Sequence[NewsItem], *, context: dic
         later = (other.source_updated_at_utc or other.published_at_utc)>(item.source_updated_at_utc or item.published_at_utc)
         reversed_stages={'denied','cancelled','terminated','termination_agreed','withdrawn','reported_cancelled','reinstated'}
         relation='supports' if same else 'updates'
-        if later and authority and old_stage in reversed_stages:
+        guidance_change=event_family(fact)=='annual_guidance' and any(
+            (current_values:={v for v in fresh if v.startswith(prefix)}) and
+            (prior_values:={v for v in event_atoms(previous) if v.startswith(prefix)}) and
+            current_values!=prior_values for prefix in ('amount:','capex_low:','capex_high:'))
+        direction_conflict=False
+        if guidance_change and item.official_source is True and other.official_source is True:
+            if later:
+                direction_conflict=_guidance_direction_conflict(previous,fact)
+            elif item.published_at_utc>other.published_at_utc:
+                direction_conflict=_guidance_direction_conflict(fact,previous)
+        if direction_conflict:
+            relation='conflicts';results.append(('review_pending','guidance_direction_conflicts_with_prior_range'))
+        elif guidance_change and later and authority and previous.kind=='guidance_revision':
+            relation='supersedes';results.append(('duplicate','superseded_by_later_known_guidance'))
+        elif (guidance_change and not later and item.published_at_utc>other.published_at_utc
+                and item.official_source is True and fact.kind=='guidance_revision'):
+            relation='updates'
+        elif later and authority and old_stage in reversed_stages:
             relation='supersedes';results.append(('duplicate','superseded_by_known_reversal'))
         elif new_stage in reversed_stages and later and authority and old_stage!=new_stage:
             relation='conflicts';results.append(('review_pending','conflicting_event_branches'))
@@ -616,6 +667,8 @@ def compare_evidence(item: NewsItem, others: Sequence[NewsItem], *, context: dic
     # Known supersession prevents an obsolete candidate from re-entering outbox;
     # conflicts remain explicitly recorded even when the old candidate is moot.
     order={'superseded_by_known_reversal':0,'superseded_by_later_known_stage':1,
+           'superseded_by_later_known_guidance':1,
+           'guidance_direction_conflicts_with_prior_range':2,
            'conflicting_event_branches':2,'conflicting_event_terms':3}
     result=min(results,key=lambda value:order[value[1]]) if results else None
     sent=[other for other in observed if other.id in notified_ids]
