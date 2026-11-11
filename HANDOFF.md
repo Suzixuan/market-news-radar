@@ -1,5 +1,17 @@
 # Market News Radar — HANDOFF
 
+## 2026-11-11 有限来源验收交付（候选未部署，整体未通过）
+
+- 源码D:\MarketNewsRadar\source；原件与回放D:\MNR-Recovery-20261110\special-audit-continued\authorized-live-probe-20261111。REQUEST_LEDGER.json记录8次真实Moomoo、4次SEC，均已耗尽，不得追加请求。没有收费AI/真实Telegram/生产写入/证券账户操作。
+- 最终同批影子shadow-before-final-v2与shadow-after-final-v2：160评估、各1初始通知、重扫0。输入都是标题，独立11优先候选都仍待核，不能视为11个确认漏报；14对照无出站，但11仍待核。没有证明整体重大召回已恢复。
+- QCOM原件总40亿美元、5部分、票息5.000%—5.800%、2028—2036到期，公众售价逐行和封面总额校验。HTTP取得04:57:08Z，后续隔离入库和模拟接受另计；11/9落款、11/10SEC受理均不等于整个事件首次披露。预计11/12交付不能写完成。
+- 实样修复跨规则家族Story拆分：SEC定价沿原launch Story，MATERIAL_UPDATE revision2，回复原模拟通知。旧版仍REVIEW_PENDING；此前错误拆Story的中间结果保留。MRVL425是采访沟通，未证明新阶段。
+- 对照135项验证XML为special-audit-continued/FINAL_TESTS_OFFICIAL_V2.xml；独立原件复核OFFICIAL_INDEPENDENT_REVIEW.md。完整正文与审计范围在EVENT_VALUE_PRODUCT_REVIEW_2026-11-11.md，旧历史对照保留。
+- render_notice/evidence_analysis模块、sender、guard不变，候选默认关闭。定价沿原简析分支；通用“原报道”实际显示本份SEC受理时刻，首次披露未知，作为展示限制记录。原LRCX完整旧快照未恢复。
+- 下一步需要私密配置、最新库/发送账本恢复或明确新防重发基线；官方材料本次由有限核验取得，未证明生产可自主补齐全部原件。不得切生产、改任务、发送历史或重试UNKNOWN；上线须一次明确人工审批和D盘回滚入口。
+
+以下为先前阶段记录；本节状态及时间口径优先。
+
 ## 2026-11-11 专项候选已交付，真实新样本验收待授权
 
 - 代码仍在D:\MarketNewsRadar\source；只改既有事实提取、Novelty/worker/store及相应测试，不改render_notice/evidence_analysis/TelegramSender或独立Health Guard。新功能默认关闭，未部署。

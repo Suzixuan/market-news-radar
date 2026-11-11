@@ -341,3 +341,42 @@ def test_price_reaction_title_without_new_disclosure_is_not_a_notice(tmp_path):
     outcome=asyncio.run(worker.evaluate_item(item))
     assert outcome.decision.action=='SILENT'
     assert worker.persist_outcome(item,outcome) is None and sender.calls==[]
+
+
+def test_amountless_bond_launch_and_pricing_keep_one_story_across_rule_families(tmp_path):
+    worker,store,_,_=setup_worker(tmp_path)
+    worker.event_evidence_enabled=True;worker.clock=lambda:NOW+timedelta(hours=1)
+    first=launch();upsert_news_items(worker.news_db_path,[first])
+    assert asyncio.run(worker.process_item(first))
+    second=priced();upsert_news_items(worker.news_db_path,[second])
+    outcome=asyncio.run(worker.evaluate_item(second))
+    assert outcome.decision.action=='MATERIAL_UPDATE'
+    assert worker.persist_outcome(second,outcome)
+    with store.connect() as db:
+        assert db.execute('SELECT count(*) FROM event_state').fetchone()[0]==1
+
+
+def test_final_sec_cover_terms_bind_issuer_amount_and_pricing_not_completion():
+    body='''$1,000,000,000
+Beacon
+$500,000,000 5.000% Notes due 2028
+$500,000,000 5.800% Notes due 2031
+We are offering the notes.
+Price to
+public(1)
+Per 2028 Note
+99.959%
+Per 2031 Note
+99.846%'''
+    item=news('sec',body,title='Beacon | 424B5')
+    item=item.model_copy(update={'url':'https://www.sec.gov/Archives/edgar/data/1234/filing.htm',
+                                'filing_type':'424B5','company_name_evidence':'Beacon'})
+    fact=extract_event(item)
+    assert fact.stage=='priced' and fact.money==('$1 billion',)
+    assert '10亿美元' in fact.headline and '定价不等于完成交割' in fact.headline
+    blank_prices=item.model_copy(update={'raw_text':body.split('Per 2028')[0]})
+    assert not (extract_event(blank_prices) and extract_event(blank_prices).eligible)
+    mismatched=item.model_copy(update={'raw_text':body.replace('$1,000,000,000','$2,000,000,000')})
+    assert not (extract_event(mismatched) and extract_event(mismatched).eligible)
+    spoof=item.model_copy(update={'url':'https://www.moomoo.com/news/notice/1234'})
+    assert not (extract_event(spoof) and extract_event(spoof).eligible)

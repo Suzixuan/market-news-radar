@@ -60,6 +60,32 @@ def acquisition_exchange_ratio(text: str, buyer: str, target: str) -> str | None
 def extract_material_action(item, fact, money_zh):
     """Extract concrete legal/capital/customer actions from bounded body clauses."""
     body = item.raw_text or ""
+    # An acquired final SEC prospectus can identify its issuer on the cover,
+    # then use "we" in the offering paragraph. Do not guess that pronoun in
+    # ordinary media copy or infer settlement from a fixed coupon schedule.
+    parsed_url=urlsplit(item.url or '')
+    issuer=item.company_name_evidence or ''
+    if (item.official_source is True and item.filing_type=='424B5'
+            and parsed_url.scheme=='https' and parsed_url.hostname=='www.sec.gov'
+            and parsed_url.path.startswith('/Archives/edgar/data/')
+            and issuer and re.search(r'^'+re.escape(issuer)+r'$',body,re.M|re.I)
+            and 'We are offering' in body and 'Price to' in body and 'public' in body
+            and not re.search(r'\bsubject to completion\b',body,re.I)):
+        cover=body.split('We are offering',1)[0]
+        tranches=re.findall(r'^\$([\d,]+) (\d+(?:\.\d+)?)% Notes due (20\d{2})$',cover,re.M)
+        total=re.search(r'^\$([\d,]+)$',cover,re.M)
+        prices=re.findall(r'Per\s+(20\d{2})\s+Note[\s\u200b]*(\d+(?:\.\d+)?)%',body)
+        priced_years=sorted(year for year,price in prices if Decimal(price)>0)
+        if (len(tranches)>=2 and total
+                and priced_years==sorted(year for _,_,year in tranches)
+                and sum(int(n.replace(',','')) for n,_,_ in tranches)==int(total[1].replace(',',''))):
+            scaled=Decimal(total[1].replace(',',''))/Decimal(10**9)
+            literal=f'${scaled:f} billion'
+            coupons=[Decimal(rate) for _,rate,_ in tranches]
+            years=[int(year) for _,_,year in tranches]
+            return fact('issuer_offering',(('issuer',issuer),),'披露债券定价条款','priced',body,
+                        f'{issuer}公布{money_zh(literal)}债券发行定价条款，分{len(tranches)}部分，票息{min(coupons):f}%—{max(coupons):f}%，到期年份{min(years)}—{max(years)}；定价不等于完成交割。','','',
+                        amount=(literal,),importance='SEC最终424B5封面主体、总额与各部分相加一致，固定票息/到期及公众价格表明确；无已交割证据')
     if item.provider == 'wallstreetcn' and _article_source(item):
         chinese = extract_chinese_capital_action(item, fact, money_zh)
         if chinese is not None:

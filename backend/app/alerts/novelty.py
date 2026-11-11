@@ -438,7 +438,11 @@ def _offering_instrument(fact) -> str:
 
 def _parts(fact) -> set[str]:
     numbers = {'two':'2','three':'3','four':'4','five':'5','six':'6','seven':'7','eight':'8','nine':'9','ten':'10'}
-    return {numbers.get(n.casefold(),n) for n in re.findall(r'\b(\d+|two|three|four|five|six|seven|eight|nine|ten)[- ](?:part|tranche)', fact.quote, re.I)}
+    parts={numbers.get(n.casefold(),n) for n in re.findall(r'\b(\d+|two|three|four|five|six|seven|eight|nine|ten)[- ](?:part|tranche)', fact.quote, re.I)}
+    if not parts and fact.kind=='issuer_offering' and 'We are offering' in fact.quote:
+        rows=re.findall(r'^\$[\d,]+ \d+(?:\.\d+)?% Notes due 20\d{2}$',fact.quote.split('We are offering',1)[0],re.M)
+        if len(rows)>=2:parts.add(str(len(rows)))
+    return parts
 
 
 def _maturities(fact) -> set[str]:
@@ -457,6 +461,7 @@ def _coupons(fact) -> set[str]:
         values.update(v+'%' for v in match.groups() if v)
     for match in re.finditer(r'\bcoupons? (?:of |at |rate of )(\d+(?:\.\d+)?)%',fact.quote,re.I):
         values.add(match[1]+'%')
+    values.update(v+'%' for v in re.findall(r'(\d+(?:\.\d+)?)% Notes due 20\d{2}',fact.quote))
     return values
 
 

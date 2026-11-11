@@ -537,6 +537,11 @@ class AlertWorker:
             return default
         symbol = str(assessment.primary_symbol)
         family = story_family(assessment.matched_rule.rule_id)
+        if self.event_evidence_enabled:
+            from app.alerts.breaking_evidence import extract_event
+            from app.alerts.novelty import event_family
+            current_fact=extract_event(item)
+            if current_fact and current_fact.eligible:family=event_family(current_fact)
         since = item.published_at_utc - timedelta(hours=48)
         observed = list_news_items(self.news_db_path, symbol=symbol, since=since, limit=200)
         validated = list_news_items_by_ids(self.news_db_path, self.store.story_article_ids_for_symbol(symbol, limit=None))
@@ -550,11 +555,15 @@ class AlertWorker:
             if not candidate_event_id:
                 continue
             prior_assessment = self._assess_rules(candidate)
+            prior_family=story_family(prior_assessment.matched_rule.rule_id) if prior_assessment.matched_rule else None
+            if self.event_evidence_enabled:
+                previous_fact=extract_event(candidate)
+                if previous_fact and previous_fact.eligible:prior_family=event_family(previous_fact)
             if (
                 not prior_assessment.is_critical
                 or prior_assessment.primary_symbol != symbol
                 or prior_assessment.matched_rule is None
-                or story_family(prior_assessment.matched_rule.rule_id) != family
+                or prior_family != family
             ):
                 continue
             from app.alerts.novelty import same_event, available_at
