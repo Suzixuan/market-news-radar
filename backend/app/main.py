@@ -220,6 +220,7 @@ def create_app(
             extras[ROLE_NEWS_MOOMOO] = MoomooSymbolNewsProvider(
                 host=cfg.moomoo_host,port=cfg.moomoo_port,
                 companies={symbol:str(detail.get('company') or '') for symbol,detail in watchlist_cfg.symbol_details.items()},
+                person_aliases={symbol:detail.get('person_aliases',[]) for symbol,detail in watchlist_cfg.symbol_details.items()},
                 limiter=moomoo_limiter)
             registry.register(ROLE_NEWS_MOOMOO,'moomoo',selected=True,configured=True,
                 stale_after_seconds=float(news_cfg.alpaca_interval_seconds)*multiplier)

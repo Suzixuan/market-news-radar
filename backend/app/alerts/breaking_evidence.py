@@ -81,7 +81,7 @@ def _has_actor(text: str, name: str) -> bool:
 
 def actor_symbols(fact: EventFact, context: dict) -> list[str]:
     names = "\n".join(name for _, name in fact.actors)
-    exact_issuer = (fact.evidence_field == 'title' and fact.kind in {'financing_plan','bond_orderbook'}) or fact.kind in {'company_acquisition','issuer_offering','guidance_revision','project_execution','contract_nonrenewal','contract_agreement','guidance_outlook'}
+    exact_issuer = (fact.evidence_field == 'title' and fact.kind in {'financing_plan','bond_orderbook'}) or fact.kind in {'company_acquisition','issuer_offering','guidance_revision','project_execution','contract_nonrenewal','contract_agreement','guidance_outlook','executive_governance'}
     def entity(value):
         value = re.sub(r'(?:,?\s+(?:Inc\.?|Incorporated|Corp\.?|Corporation|Ltd\.?|Limited|PLC))+$','',value,flags=re.I)
         return re.sub(r'[^a-z0-9\u4e00-\u9fff]','',value.casefold())
@@ -437,6 +437,18 @@ def extract_event(item: NewsItem) -> EventFact | None:
 
 
 def evidence_analysis(fact: EventFact, *, item: NewsItem | None = None) -> str:
+    if fact.kind == 'executive_governance':
+        considered=fact.stage in {'removal_considered','reported_removal_considered'}
+        plain=('大白话：这条消息的重点是CEO能否继续履职和公司如何交接。报道中的考虑免职还不是正式决定。' if considered else
+               '大白话：董事会已启动调查，说明事件进入公司治理程序；调查结论和CEO是否继续履职仍需分开判断。' if fact.stage in {'board_investigation','reported_investigation'} else
+               '大白话：这一条已经报告免职进展；具体生效时间和交接安排仍以原文为准。' if fact.stage in {'removed','reported_removed'} else
+               '大白话：公司披露保留职务或否认免职计划，必须更新此前的免职预期。')
+        return (plain+
+                '\n\n潜在影响（推断）：若调查或人事决定影响CEO履职，战略执行、客户沟通和接班安排可能承压。'
+                '原文没有证明订单取消、交付中断或收入损失，不能把治理风险直接换算成业绩损失。'
+                '\n\n后续推演：董事会正式决定、调查结论及继任安排才是下一步关键变化；'
+                '如公司保留其职务或否认免职报道，应据新事实更新，不能继续重复旧的免职预期。'
+                '\n\n关联性：客户和AI供应链可能关注业务连续性，但只有新的交付、采购或合作证据，才能确认经营影响已向其他公司传导。')
     """Optional, evidence-triggered interpretation; never use parser cautions as prose.
 
     The fact has already bound issuer, period, money and stage to one source.
@@ -757,6 +769,8 @@ def render_notice(item: NewsItem, decision: AlertDecision) -> str:
         icon, label = "🟠", "重大媒体线索"
     if fact.kind == 'issuer_offering' and item.official_source is not True:
         icon, label = '🟠', '重大媒体线索'
+    if fact.kind == 'executive_governance' and item.official_source is not True:
+        icon, label = '🟠', '重大治理线索'
     if fact.kind == 'product_production_exit' and item.official_source is not True:
         icon, label = '🟠', '重大媒体线索'
     if fact.kind == 'buyback_authorization' and item.official_source is not True:
@@ -785,6 +799,10 @@ def render_notice(item: NewsItem, decision: AlertDecision) -> str:
     lead = fact.headline if fact.headline.startswith(item.source+'转述') else f"据{item.source}报道，{fact.headline.removeprefix('媒体报道：')}"
     if item.official_source is True and urlsplit(item.url or '').hostname == 'www.sec.gov':
         lead = '根据公司向SEC提交的文件，' + fact.headline.removeprefix('媒体报道：')
+    elif fact.kind == 'executive_governance' and item.official_source is True:
+        lead = '根据公司公开材料，' + fact.headline
+    elif fact.kind == 'executive_governance' and re.search(r'\bWSJ\s*$',item.title):
+        lead = f'据{item.source}转述《华尔街日报》，' + fact.headline
     elif (fact.kind == 'buyback_authorization' and item.official_source is not True
           and item.source.casefold() == 'fiscal.ai'
           and urlsplit(item.url or '').hostname == 'www.prnewswire.com'):

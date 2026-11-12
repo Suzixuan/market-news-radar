@@ -217,7 +217,7 @@ class UrgentRuleEngine:
                            "contract_nonrenewal": "major_contract", "contract_agreement": "major_contract",
                            "acquisition_agreement": "merger_acquisition", "buyback_authorization": "material_buyback",
                            "project_cancelled": "data_center_delay_cancel", "project_execution": "data_center_delay_cancel", "court_order": "material_lawsuit",
-                           "investment_approval": "regulatory_investigation"}
+                           "investment_approval": "regulatory_investigation", "executive_governance": "executive_departure"}
                 rule_id = mapping.get(fact.kind)
                 rule = next((rule for rule in URGENT_RULES if rule.rule_id == rule_id), None)
                 if rule is None:

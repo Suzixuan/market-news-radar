@@ -510,6 +510,8 @@ def event_atoms(fact) -> frozenset[str]:
         atoms.update('term:'+v.casefold() for v in re.findall(r'\b(?:multi-year|\d+-year)\b',fact.quote,re.I))
     elif fact.kind=='buyback_authorization':
         atoms.add('instrument:preferred' if re.search(r'\bpreferred stock\b',fact.quote,re.I) else 'instrument:shares')
+    elif fact.kind=='executive_governance':
+        atoms.add('scope:ceo_governance')
     elif event_family(fact)=='annual_guidance':
         if (scope:=_guidance_scope(fact)):
             atoms.update(('guidance_year:'+scope[0],'guidance_metric:'+scope[1]))
@@ -567,6 +569,8 @@ def same_event(left: NewsItem, right: NewsItem, context: dict) -> bool:
         return bool(_guidance_scope(a) and _guidance_scope(a)==_guidance_scope(b))
     if a.kind == b.kind == 'company_acquisition':
         return True  # Buyer AND target must match, not just one watchlist ticker.
+    if a.kind == b.kind == 'executive_governance':
+        return True  # Above: both issuer and named executive must match.
     if event_family(a)=='capital_offering':
         instrument = _offering_instrument(a)
         if not instrument or instrument!=_offering_instrument(b):
@@ -620,6 +624,7 @@ def compare_evidence(item: NewsItem, others: Sequence[NewsItem], *, context: dic
         'capital_offering': {'announced':0,'announced_planned':0,'launched':1,'priced':2,'completed':3},
         'company_acquisition': {'reported_talks':0,'reported_agreement':1,'definitive_agreement':2,'approved':3,'completed':4},
         'product_exit': {'planned':0,'reported_exit':0,'reported_stopped':1},
+        'executive_governance': {'reported_investigation':0,'board_investigation':0,'reported_removal_considered':1,'removal_considered':1,'reported_removed':2,'removed':2},
     }
     rank=rank_groups.get(event_family(fact),{})
     observed=[]

@@ -108,6 +108,7 @@ def build_headless_sync(settings: Settings) -> tuple[WatchlistNewsSyncService, P
             host=settings.moomoo_host,
             port=settings.moomoo_port,
             companies=companies,
+            person_aliases={symbol:details.get('person_aliases',[]) for symbol,details in watchlist.symbol_details.items()},
             limiter=limiter(news_cfg.moomoo_requests_per_window, news_cfg.moomoo_window_seconds),
         )
     if settings.sec_edgar_enabled:

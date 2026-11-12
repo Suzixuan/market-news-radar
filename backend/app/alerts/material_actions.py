@@ -44,7 +44,7 @@ def _article_source(item) -> bool:
         return bool(re.fullmatch(r'/post/\d+/[^/]+', parsed.path))
     if parsed.hostname in {'www.prnewswire.com','www.businesswire.com'}:
         return bool(re.search(r'/news-releases/|/news/home/',parsed.path))
-    return item.source.casefold() in {"reuters", "bloomberg", "benzinga", "dow jones", "yahoo", "financial times", "wall street journal"} or parsed.hostname in {
+    return item.source.casefold() in {"reuters", "bloomberg", "benzinga", "dow jones", "yahoo", "financial times", "wall street journal", "wsj"} or parsed.hostname in {
         "www.reuters.com", "www.bloomberg.com", "www.benzinga.com", "www.morningstar.com", "www.wsj.com", "www.ft.com", "www.marketscreener.com", "www.barchart.com"}
 
 
@@ -58,9 +58,60 @@ def acquisition_exchange_ratio(text: str, buyer: str, target: str) -> str | None
     return f'{Decimal(match[1]).normalize():f}' if match else None
 
 
+def extract_executive_governance(item, fact):
+    if not _article_source(item):
+        return None
+    text=item.raw_text or item.title
+    field='raw_text' if item.raw_text else 'title'
+    intro=re.search(r'^(?P<issuer>'+NAME+r') (?i:(?:founder and )?CEO) (?P<executive>'+NAME+r') sent the following email',text,re.M)
+    if intro:
+        board=re.escape(intro['issuer'])+r"'s (?i:Board of Directors has initiated an independent investigation)"
+        investigation=re.search(board,text)
+        direct_scope=re.search(board+r' (?i:into|of) (?i:CEO) '+re.escape(intro['executive'])+r'(?=[.;]|$)',text)
+        letter_scope=(item.official_source is True and 'I was unfaithful to my wife.' in text and
+                      re.search(r'Regarding the national security concerns raised in news reports, '+board+r'\.\s+I support the investigation',text))
+        if investigation and (direct_scope or letter_scope) and not re.search(r'\b(?:false|denied|not)\b',text[max(0,investigation.start()-45):investigation.start()],re.I):
+            admission='CEO在公司公开信中承认婚外情；' if letter_scope else ''
+            return fact('executive_governance',(('issuer',intro['issuer']),('executive',intro['executive'])),
+                '董事会启动独立调查','board_investigation' if item.official_source is True else 'reported_investigation',text,
+                f'{intro["issuer"]}披露涉及CEO {intro["executive"]}的董事会独立调查。'+admission+
+                '调查涉及报道提出的国家安全疑虑；启动调查不等于指控成立，也不等于CEO已离任。' if letter_scope else
+                f'{intro["issuer"]}披露涉及CEO {intro["executive"]}的董事会独立调查；尚不等于指控成立或已离任。',
+                '','',field=field,importance='公司、现任CEO和董事会已采取的调查动作均在同份公开信中明确绑定')
+    for original in _clauses(text):
+        clause=re.sub(r'^(?:Exclusive\s*\|\s*|(?:Reuters|WSJ)\s*[:—-]\s*)','',original)
+        if re.match(r'(?i)(?:if|should|could|would|what if)\b',clause):
+            continue
+        plan=re.match(r"(?P<issuer>"+NAME+r")(?i:'s board(?: of directors)?)?\s+"
+            r'(?P<action>(?i:is preparing to oust|is considering removing|has removed|has retained|has denied plans to oust))\s+'
+            r'(?i:(?:its )?(?:(?P<role_issuer>'+NAME+r') )?CEO)\s+(?P<executive>'+NAME+r')(?=\s*[-,.;]|$)',clause)
+        meeting=re.match(r'(?P<issuer>'+NAME+r') (?i:board meeting (?:wednesday|today) to decide whether to oust CEO) (?P<executive>'+NAME+r')(?=\s*[-,.;]|$)',clause)
+        match=plan or meeting
+        if not match:
+            continue
+        if plan and plan['role_issuer'] and plan['role_issuer'].casefold()!=plan['issuer'].casefold():
+            continue
+        action=plan['action'].casefold() if plan else 'considering'
+        official=item.official_source is True
+        if action=='has removed':
+            stage='removed' if official else 'reported_removed';verb='已免去';caution='这是免职进展，不能推断继任者身份或业务合同已经改变。'
+        elif action in {'has retained','has denied plans to oust'}:
+            stage='reinstated';verb='保留' if action=='has retained' else '否认拟免去';caution='不能继续把此前的免职计划当成已执行结果。'
+        else:
+            stage='removal_considered' if official else 'reported_removal_considered';verb='正考虑免去';caution='这是考虑或准备阶段，不能写成已经罢免、辞职或已任命继任者。'
+        return fact('executive_governance',(('issuer',match['issuer']),('executive',match['executive'])),
+                    verb+'CEO职务',stage,original,
+                    f'{match["issuer"]}{verb}CEO {match["executive"]}的职务。'+caution,'','',
+                    field=field,importance='可靠来源同句明确公司、CEO身份和董事会/公司的人事决策阶段')
+    return None
+
+
 def extract_material_action(item, fact, money_zh):
     """Extract concrete legal/capital/customer actions from bounded body clauses."""
     body = item.raw_text or ""
+    governance = extract_executive_governance(item, fact)
+    if governance is not None:
+        return governance
     # An acquired final SEC prospectus can identify its issuer on the cover,
     # then use "we" in the offering paragraph. Do not guess that pronoun in
     # ordinary media copy or infer settlement from a fixed coupon schedule.

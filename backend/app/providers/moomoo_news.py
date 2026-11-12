@@ -161,10 +161,12 @@ class MoomooSymbolNewsProvider(SymbolNewsProvider):
         port: int,
         companies: dict[str, str],
         limiter: SlidingWindowRateLimiter,
+        person_aliases: dict[str, list[str]] | None = None,
     ) -> None:
         self.search_provider = MoomooNewsProvider(host=host, port=port)
         self.companies = {key.upper(): value.strip() for key, value in companies.items() if value.strip()}
         self.limiter = limiter
+        self.person_aliases = person_aliases or {}
 
     async def connect(self) -> None:
         await _check_opend_listener(self.search_provider.host,self.search_provider.port)
@@ -184,6 +186,10 @@ class MoomooSymbolNewsProvider(SymbolNewsProvider):
             company = self.companies.get(symbol.upper())
             if company and company.casefold() != symbol.casefold():
                 queries.append(company)
+            people=self.person_aliases.get(symbol.upper(), [])
+            if people:
+                queries.extend([str(people[0]).strip(), f'{company} CEO'] if company else [str(people[0]).strip()])
+            queries=list(dict.fromkeys(q for q in queries if q))
             for query in queries:
                 await self.limiter.acquire()
                 limit = min(100, max(1, int(max_items)))
