@@ -225,7 +225,7 @@ def connect(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
         conn.execute("PRAGMA query_only=ON")
         return conn
     ensure_db_dir(db_path)
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
     return conn
 
