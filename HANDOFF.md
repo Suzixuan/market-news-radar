@@ -1,5 +1,12 @@
 # Market News Radar — HANDOFF
 
+## 2026-11-12 重大漏报系统复核（当前）
+
+- 实际运行b53f5b1/v0.28.5-governance-fix.1，D盘runtime与原任务静默启动；固定恢复起点的时刻未改变。已核验新worker处理新增真实WSCN材料，不宣称重大通知时效通过。
+- NVDA一次补报原outbox abfd85d7...结果delivery_unknown、attempts=1、无回执；不得重新执行one-case脚本或自动重试。手机确认仍待用户。脚本首次显式HTTP transport绕过环境代理，已修脚本，不把UNKNOWN当确定失败。
+- 融资计划/日期边界为新增本地候选，未部署：精确公司/动作/金额上下限/计划阶段；金额等值去重；日期区间与具体时间缺口退出；旧BASELINE不重置、历史不批量补发。162相关定向验证，保留1项既有依赖警告，不代替产品验收。
+- 完整证据D:/MarketNewsRadar/operations/systemic-recall-audit-20261112/RESULT.md、SYSTEMIC_FINDINGS.json、RUNTIME_AFTER_B53.json；b53回滚脚本在邻近nvda-governance-audit-20261112/rollback-b53.ps1，保留数据及UNKNOWN。新增候选需统一上线批准，不增加AI/新闻请求/测试消息。
+
 ## 2026-11-12 推送运行恢复（用户后续明确批准）
 
 - 已实际上线D盘v0.28.4-event-value-recovery.2/d49f099；后端与原worker、OpenD守护及故障守护任务入口迁D盘静默运行。Token与数字私聊目标已本机核验，不保存到仓库。

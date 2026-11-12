@@ -209,7 +209,7 @@ class UrgentRuleEngine:
             actors = actor_symbols(fact, self.watchlist.symbol_details)
             if actors:
                 mapping = {"company_acquisition": "merger_acquisition", "asset_purchase": "merger_acquisition",
-                           "issuer_offering": "financing", "equity_investment": "financing", "financing_support": "financing",
+                           "issuer_offering": "financing", "financing_plan": "financing", "equity_investment": "financing", "financing_support": "financing",
                            "capital_disclosure": "financing", "stock_split": "financing",
                            "guidance_range": "guidance_change", "guidance_revision": "guidance_change", "guidance_outlook": "guidance_change",
                            "service_recovery": "outage_cyber", "service_outage": "outage_cyber", "cybersecurity_breach": "outage_cyber",

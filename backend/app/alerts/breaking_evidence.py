@@ -437,6 +437,17 @@ def extract_event(item: NewsItem) -> EventFact | None:
 
 
 def evidence_analysis(fact: EventFact, *, item: NewsItem | None = None) -> str:
+    if fact.kind=='financing_plan' and fact.evidence_field=='title' and any(d['key']=='amount_bound' for d in fact.details):
+        bound=next(d['value'] for d in fact.details if d['key']=='amount_bound')
+        tool=next((d['value'] for d in fact.details if d['key']=='financing_tool'),'')
+        tool_context=('标题指向债务融资，但利率、期限及资金用途仍需原件确认，不能把计划金额直接算作净增负债。' if re.search(r'debt|notes|bonds',tool) else
+                      '标题指向股权融资，潜在稀释取决于发行数量、价格及条款，不能把计划金额当作已完成发行。' if tool else
+                      '标题没有交代股权、债券或其他融资工具，不能直接断言会稀释股东，也不能把计划金额算作净增负债。')
+        constraint='“至少”是下限，不是已经募集的金额。' if bound=='at least' else '“最多”是上限，不是已经募集的金额。' if bound=='up to' else ''
+        return ('大白话：这条报道说的是准备筹钱，还没有证明钱已到账。'+constraint+
+                tool_context+
+                '\n\n潜在影响（条件）：若融资落实，可增加可用资金；实际成本和股东影响取决于工具、条款及用途。'
+                '后续定价、签约或完成发行才是新的阶段，转载这项计划不应再算一笔新融资。')
     if fact.kind == 'executive_governance':
         considered=fact.stage in {'removal_considered','reported_removal_considered'}
         plain=('大白话：这条消息的重点是CEO能否继续履职和公司如何交接。报道中的考虑免职还不是正式决定。' if considered else

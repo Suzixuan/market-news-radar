@@ -573,6 +573,10 @@ def same_event(left: NewsItem, right: NewsItem, context: dict) -> bool:
         return True  # Above: both issuer and named executive must match.
     if event_family(a)=='capital_offering':
         instrument = _offering_instrument(a)
+        if (a.kind==b.kind=='financing_plan' and not instrument and not _offering_instrument(b)
+                and a.stage==b.stage and {money_zh(v) for v in a.money}=={money_zh(v) for v in b.money}
+                and abs((left.published_at_utc-right.published_at_utc).total_seconds())<=7*86400):
+            return True
         if not instrument or instrument!=_offering_instrument(b):
             return False
         if _currency(a) and _currency(b) and _currency(a)!=_currency(b):
@@ -666,9 +670,10 @@ def compare_evidence(item: NewsItem, others: Sequence[NewsItem], *, context: dic
                 (new_values:={v for v in fresh if v.startswith(prefix)}) and
                 (old_values:={v for v in event_atoms(previous) if v.startswith(prefix)}) and
                 not new_values.issubset(old_values)
-                for prefix in ('amount:','coupon:','exchange_ratio:')):
+                for prefix in ('amount:','coupon:','exchange_ratio:','detail:amount_bound:')):
             relation='conflicts'
-            if (later and authority) or (other.official_source is True and item.official_source is not True):
+            if ((later and authority) or (other.official_source is True and item.official_source is not True)
+                    or (fact.kind=='financing_plan' and item.official_source is not True)):
                 results.append(('review_pending','conflicting_event_terms'))
         relations.append(dict(article_id=other.id,version=other.content_version(),relation=relation,
                               published_at=other.published_at_utc.isoformat(),available_at=available_at(other).isoformat(),

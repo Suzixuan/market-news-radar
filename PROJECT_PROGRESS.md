@@ -1,5 +1,12 @@
 # Market News Radar V1 — 项目进度
 
+## 2026-11-12 重大漏报系统复核（当前）
+
+- 用户批准的NVDA治理修复b53f5b1已上线v0.28.5-governance-fix.1；公司/高管查询与结构事实补齐，复用原限流、规则和outbox。API版本及新worker处理新增WSCN材料已实核。
+- NVDA获准单条补报已尝试1次，结果delivery_unknown、无API回执；不自动重试，手机确认待用户回答。一次性脚本显式transport未沿用环境代理的问题已修，但不据此认定未送达。生产sender未改。
+- 另确认CRWV大额融资计划漏识别、日期排序锚点误当恢复起点证据，完成本地候选及隔离回归，尚未部署。日期歧义不自动补发，精确时间补入后可退出具体待核，已有BASELINE不重置。
+- 真实854条隔离判断仅新增1项CRWV计划融资，不能把其余待核统称重大漏报或报告全局召回通过。当前证据、预览、未解项及回滚见D:/MarketNewsRadar/operations/systemic-recall-audit-20261112/RESULT.md。AI关闭、无新增付费或来源请求；后续候选上线仍需一次明确批准。
+
 ## 2026-11-12 推送运行恢复（用户后续明确批准）
 
 - 已实际上线D盘v0.28.4-event-value-recovery.2/d49f099；后端与原worker、OpenD守护及故障守护任务入口迁D盘静默运行。Token与数字私聊目标已本机核验，不保存到仓库。

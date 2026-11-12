@@ -687,6 +687,27 @@ def extract_reported_product_or_tranches(item, fact):
 def extract_financing_headline(item, fact, money_zh):
     """Use a complete headline claim only with compatible body evidence."""
     body=item.raw_text or ''
+    parsed=urlsplit(item.url or '')
+    translated_wire=(item.provider=='moomoo' and item.source.casefold() in {'zhitong finance','智通财经'}
+                     and parsed.scheme=='https' and parsed.hostname=='www.moomoo.com'
+                     and re.match(r'/news/(?:post|flash)/\d+(?:/|$)',parsed.path))
+    if not body and (_article_source(item) or translated_wire) and not re.match(r'(?i)(?:if|should|could|would)\b',item.title):
+        plan=re.match(r'(?P<issuer>'+NAME+r')(?:\s*\([A-Z][A-Z0-9.]*\))?\s+'
+                      r'(?i:plans to raise|intends to raise)\s+(?P<bound>(?i:at least|up to)\s+)?(?P<amount>(?i:'+AMOUNT+r'))(?=\s|[.,:]|$)',item.title)
+        if plan and Decimal(money_zh(plan['amount']).removesuffix('亿美元'))>=10:
+            tail=item.title[plan.end():]
+            if not re.match(r'\s*(?i:(?:in\s+)?(?:(?:annual|quarterly|total|additional)\s+)?(?:revenue|sales|earnings|price target|dividend))\b',tail):
+                bound=(plan['bound'] or '').strip().casefold()
+                qualifier={'at least':'至少','up to':'最多','':''}[bound]
+                instrument=re.match(r'\s+(?i:in|through|via)\s+(?i:(?:an?|the)\s+)?(?P<tool>(?i:(?:senior |unsecured |convertible )*(?:debt|equity|notes|bonds|stock)))\b',tail)
+                tool=instrument['tool'].casefold() if instrument else ''
+                tool_zh=('债务融资' if re.search(r'debt|notes|bonds',tool) else '股权融资') if tool else ''
+                details=[dict(key='amount_bound',value=bound or 'reported_amount',period='plan',stage='planned',quote=plan[0])]
+                if tool:details.append(dict(key='financing_tool',value=tool,period='plan',stage='planned',quote=instrument[0]))
+                return fact('financing_plan',(('issuer',plan['issuer']),),'披露大额融资计划','announced_planned',item.title,
+                    f'媒体报道：{plan["issuer"]}计划筹集{qualifier}{money_zh(plan["amount"])}'+(f'，标题提到{tool_zh}' if tool else '')+'；这是计划，未证明完成或资金到账。',
+                    '','',field='title',amount=(plan['amount'],),importance='可靠媒体标题同句明确公司、大额筹资动作、金额及计划阶段',
+                    details=tuple(details))
     if not body or re.search(AMOUNT,body,re.I) or not _article_source(item):
         return None
     if not re.search(r'\b(?:bonds?|notes?|coupons?|tranches?)\b',body,re.I):

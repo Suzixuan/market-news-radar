@@ -237,8 +237,36 @@ class AlertWorker:
     def _recovery_history(self, item: NewsItem) -> bool:
         # A fixed, explicitly approved boundary after loss of the delivery ledger.
         # It never advances on reboot and is not a rolling news-age filter.
-        return (self.notification_recovery_cutoff_utc is not None
-                and (item.source_updated_at_utc or item.published_at_utc) < self.notification_recovery_cutoff_utc)
+        return self._recovery_time_state(item) == 'history'
+
+    def _recovery_time_state(self, item: NewsItem) -> str:
+        cutoff=self.notification_recovery_cutoff_utc
+        if cutoff is None:return 'eligible'
+        if item.source_updated_at_utc is not None:
+            return 'history' if item.source_updated_at_utc < cutoff else 'eligible'
+        if (item.provider_metadata or {}).get('published_time_precision')=='date':
+            # A date with unknown timezone is an interval, never a midnight instant.
+            day=item.published_at_utc.replace(hour=0,minute=0,second=0,microsecond=0)
+            earliest=day-timedelta(hours=14)
+            latest=day+timedelta(days=1,hours=12)
+            if latest<=cutoff:return 'history'
+            if earliest>=cutoff:return 'eligible'
+            return 'unknown'
+        return 'history' if item.published_at_utc < cutoff else 'eligible'
+
+    def _resolved_recovery_time_gaps(self, items: list[NewsItem]) -> set[str]:
+        if self.notification_recovery_cutoff_utc is None:return set()
+        available={item.id:item for item in items}
+        resolved=set()
+        with self.store.connect() as db:
+            rows=db.execute("SELECT article_id,decision_json FROM article_state WHERE decision_action='REVIEW_PENDING'").fetchall()
+        for row in rows:
+            try:reason=json.loads(row['decision_json'] or '{}').get('reason_if_not_pushed') or ''
+            except (TypeError,ValueError):continue
+            item=available.get(row['article_id'])
+            if reason.startswith('recovery_cutoff_time_unknown:') and item and self._recovery_time_state(item)!='unknown':
+                resolved.add(item.id)
+        return resolved
 
     async def scan_once(self, *, limit: int | None = None, deliver_callback=None, max_ai_evaluations: int | None = None) -> dict[str, int | str]:
         started = perf_counter()
@@ -276,12 +304,21 @@ class AlertWorker:
         would_send = 0
         deduped = 0
         versions = self.store.article_versions()
+        resolved_time_gaps=self._resolved_recovery_time_gaps(items)
         history = [item for item in items if item.id not in versions and self._recovery_history(item)]
         if history:
             self.store.establish_baseline(history)
+        for item in items:
+            if item.id in resolved_time_gaps and self._recovery_history(item):
+                self.store.record_decision(item=item,
+                    decision=AlertDecision(action='SILENT',reason_if_not_pushed='before_fixed_recovery_start:precise_time_resolved'),
+                    event_id=self.store.event_id_for_article(item.id),message_text=None,
+                    destination=destination_key(self.telegram_chat_id),enqueue=False,
+                    ai_started_at=None,ai_finished_at=None,
+                    evaluation_started_at=self.clock(),evaluation_finished_at=self.clock())
         if self.event_evidence_enabled:
             self._scan_evidence = items
-        pending = [item for item in items if versions.get(item.id) != item.content_version() and not self._recovery_history(item)]
+        pending = [item for item in items if (versions.get(item.id) != item.content_version() or item.id in resolved_time_gaps) and not self._recovery_history(item)]
         pending.sort(key=lambda item: (item.provider_metadata.get("mnr_collection_mode") not in {"startup_catchup","historical_backfill"}, item.source_updated_at_utc or item.published_at_utc,
                                        item.persisted_at_utc or item.fetched_at_utc), reverse=True)
         fast = {}
@@ -497,6 +534,11 @@ class AlertWorker:
         from app.alerts.breaking_evidence import review_breaking
         context = self.policy.rules.watchlist.symbol_details if self.policy else self.decisions.symbol_context
         decision, _ = review_breaking(item, outcome.decision, symbol_context=context)
+        if decision.action in {'BREAKING','MATERIAL_UPDATE'} and self._recovery_time_state(item)=='unknown':
+            # Do not widen the user's one-time history exclusion, or falsely archive
+            # a potentially new fact. A precise source update can resolve this gap.
+            decision=decision.model_copy(update={'action':'REVIEW_PENDING',
+                'reason_if_not_pushed':'recovery_cutoff_time_unknown:source_date_has_no_publication_instant'})
         evaluation_finished = outcome.evaluation_finished_at or self.clock()
         evaluation_started = outcome.evaluation_started_at or evaluation_finished
         event_id: str | None = None
