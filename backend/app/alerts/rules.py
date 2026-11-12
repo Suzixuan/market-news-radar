@@ -298,7 +298,7 @@ class UrgentRuleEngine:
             event_type=rule.event_type,
             new_fact_zh=f"{symbol} 报道涉及{label}",
             fact_detail_zh=detail,
-            why_it_matters_zh='',
+            why_it_matters_zh=rule.reason_zh,
             uncertainty_zh=boundary,
             evidence_ids=[item.id],
             analysis_mode="rule_fallback",
