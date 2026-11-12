@@ -106,12 +106,52 @@ def extract_executive_governance(item, fact):
     return None
 
 
+def extract_employee_data_disclosure(item, fact):
+    if not item.raw_text or not _article_source(item):return None
+    for sentence in re.split(r'[。！？\n]',item.raw_text):
+        if re.match(r'\s*(?:对此[，,]\s*)?(?:如果|假如|倘若|若)',sentence):continue
+        statement=re.match(r'\s*(?:对此[，,]\s*)?(?P<issuer>[\u4e00-\u9fffA-Za-z][\u4e00-\u9fffA-Za-z0-9 .&-]{1,35}?)(?:今日|今天|近日)?(?:证实|确认|披露)[，,:：]\s*'
+            r'(?P<scope>(?:部分|多名|大量)(?:在职及离职|在职|离职)?员工(?:个人)?资料)(?:遭|被)(?:未经授权公开|泄露|外泄)(?P<rest>.*)',sentence)
+        if not statement:continue
+        issuer=statement['issuer'].strip()
+        rest=statement['rest']
+        remaining=item.raw_text[item.raw_text.find(sentence)+len(sentence):]
+        if (re.match(r'\s*的?(?:传闻|报道|消息)(?:不实|不属实|属实与否尚不确定)',rest)
+                or re.search(r'(?:公司|'+re.escape(issuer)+r')(?:随后|之后)?(?:更正|澄清)(?:称|表示)?[，,：:]?(?:并)?(?:无|没有|未发生)(?:任何)?(?:员工)?(?:个人)?资料(?:泄露|外泄|公开)',rest+remaining)):
+            continue
+        # Keep supplier attribution and lack of intrusion evidence separate from
+        # the company's actual acknowledgement of exposed employee information.
+        details=[dict(key='data_scope',value='employee_personal_data',period='incident',stage='reported_confirmation',quote=statement[0])]
+        separate=re.search(r'(?:这是|此次(?:为|是))另一起(?:独立)?(?:事件|资料外泄)[，,]?(?:与此前(?:的)?资料外泄无关)?',remaining[:100])
+        if separate:
+            details.append(dict(key='separate_incident',value=item.published_at_utc.isoformat(),period='incident',stage='reported_confirmation',quote=separate[0]))
+        headline=f'{issuer}证实{statement["scope"]}遭未经授权公开。'
+        supplier=re.search(r'这些资料与(?P<supplier>某家云端服务供应商)系统服务中的资料相符',statement['rest'])
+        own_system=re.search(r'(?:目前)?没有证据显示'+re.escape(issuer)+r'自身资料系统遭到入侵',statement['rest'])
+        if supplier:
+            headline+='公司称这些资料与云端服务供应商系统服务中的资料相符。'
+            details.append(dict(key='supplier_context',value='records_match_cloud_supplier',period='incident',stage='reported_confirmation',quote=supplier[0]))
+        if own_system:
+            headline+='目前没有证据显示公司自身资料系统被入侵。'
+            details.append(dict(key='own_system_intrusion',value='no_evidence_reported',period='incident',stage='reported_confirmation',quote=own_system[0]))
+        claim=re.search(r'宣称掌握高达(?P<count>\d+(?:\.\d+)?万?笔)记录[、，,]?资料容量达(?P<volume>\d+(?:\.\d+)?(?:GB|TB|MB))',item.raw_text,re.I)
+        if claim:
+            headline+=f'报道中的{claim["count"]}记录、{claim["volume"]}来自兜售者说法，不是公司确认的受影响总量。'
+            for key in ('count','volume'):
+                details.append(dict(key='alleged_'+key,value=claim[key],period='incident',stage='unverified_claim',quote=claim[0]))
+        return fact('cybersecurity_breach',(('operator',issuer),),'回应员工个人资料外泄','reported_employee_data_disclosure',item.raw_text,
+            headline,'','',details=tuple(details),importance='可靠来源转述具名公司确认员工资料未经授权公开；范围与入侵结论分别保留')
+    return None
+
+
 def extract_material_action(item, fact, money_zh):
     """Extract concrete legal/capital/customer actions from bounded body clauses."""
     body = item.raw_text or ""
     governance = extract_executive_governance(item, fact)
     if governance is not None:
         return governance
+    disclosure=extract_employee_data_disclosure(item,fact)
+    if disclosure is not None:return disclosure
     # An acquired final SEC prospectus can identify its issuer on the cover,
     # then use "we" in the offering paragraph. Do not guess that pronoun in
     # ordinary media copy or infer settlement from a fixed coupon schedule.

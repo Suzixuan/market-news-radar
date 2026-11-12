@@ -82,6 +82,8 @@ def _has_actor(text: str, name: str) -> bool:
 def actor_symbols(fact: EventFact, context: dict) -> list[str]:
     names = "\n".join(name for _, name in fact.actors)
     exact_issuer = (fact.evidence_field == 'title' and fact.kind in {'financing_plan','bond_orderbook'}) or fact.kind in {'company_acquisition','issuer_offering','guidance_revision','project_execution','contract_nonrenewal','contract_agreement','guidance_outlook','executive_governance'}
+    if fact.kind=='cybersecurity_breach' and any(d['key']=='data_scope' and d['value']=='employee_personal_data' for d in fact.details):
+        exact_issuer=True
     def entity(value):
         value = re.sub(r'(?:,?\s+(?:Inc\.?|Incorporated|Corp\.?|Corporation|Ltd\.?|Limited|PLC))+$','',value,flags=re.I)
         return re.sub(r'[^a-z0-9\u4e00-\u9fff]','',value.casefold())
@@ -437,6 +439,13 @@ def extract_event(item: NewsItem) -> EventFact | None:
 
 
 def evidence_analysis(fact: EventFact, *, item: NewsItem | None = None) -> str:
+    if fact.kind=='cybersecurity_breach' and fact.stage=='reported_employee_data_disclosure':
+        detail={d['key']:d['value'] for d in fact.details}
+        plain='大白话：公司承认的是部分员工个人资料被公开，不等于芯片设计资料泄露或产线停工。'
+        if detail.get('supplier_context')=='records_match_cloud_supplier':
+            plain+='现有说法把排查范围指向存有相符资料的云端服务商，但尚未证明该服务商如何失守。'
+        return (plain+'\n\n潜在影响（推断）：员工隐私保护、资料处置和供应商管理可能增加处理成本；现有材料不能推算罚款、赔偿或营收损失。'
+                '\n\n后续推演：若进一步披露生产系统或客户资料受影响，才需要上调经营风险；若范围限于员工资料，不能据此断言客户订单或产能受损。')
     if fact.kind=='financing_plan' and fact.evidence_field=='title' and any(d['key']=='amount_bound' for d in fact.details):
         bound=next(d['value'] for d in fact.details if d['key']=='amount_bound')
         tool=next((d['value'] for d in fact.details if d['key']=='financing_tool'),'')
@@ -782,6 +791,8 @@ def render_notice(item: NewsItem, decision: AlertDecision) -> str:
         icon, label = '🟠', '重大媒体线索'
     if fact.kind == 'executive_governance' and item.official_source is not True:
         icon, label = '🟠', '重大治理线索'
+    if fact.kind=='cybersecurity_breach' and fact.stage=='reported_employee_data_disclosure' and item.official_source is not True:
+        icon, label = '🟠', '重大媒体线索'
     if fact.kind == 'product_production_exit' and item.official_source is not True:
         icon, label = '🟠', '重大媒体线索'
     if fact.kind == 'buyback_authorization' and item.official_source is not True:

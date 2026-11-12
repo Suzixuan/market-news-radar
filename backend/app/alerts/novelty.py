@@ -512,6 +512,8 @@ def event_atoms(fact) -> frozenset[str]:
         atoms.add('instrument:preferred' if re.search(r'\bpreferred stock\b',fact.quote,re.I) else 'instrument:shares')
     elif fact.kind=='executive_governance':
         atoms.add('scope:ceo_governance')
+    elif fact.kind=='cybersecurity_breach' and fact.stage=='reported_employee_data_disclosure':
+        atoms.add('scope:employee_personal_data')
     elif event_family(fact)=='annual_guidance':
         if (scope:=_guidance_scope(fact)):
             atoms.update(('guidance_year:'+scope[0],'guidance_metric:'+scope[1]))
@@ -524,7 +526,8 @@ def event_atoms(fact) -> frozenset[str]:
     # principal amount. Missing terms in a shorter reprint are not new facts.
     atoms.update('detail:'+d['key']+':'+d['period']+':'+d['stage']+':'+
                  (format(Decimal(d['value']).normalize(),'f') if d['key'].endswith('_pct') else d['value'])
-                 for d in fact.details if d['key'] != 'document_date')
+                 for d in fact.details if d['key'] != 'document_date'
+                 and not (fact.kind=='cybersecurity_breach' and fact.stage=='reported_employee_data_disclosure' and d['stage']=='unverified_claim'))
     return frozenset(atoms)
 
 
@@ -571,6 +574,12 @@ def same_event(left: NewsItem, right: NewsItem, context: dict) -> bool:
         return True  # Buyer AND target must match, not just one watchlist ticker.
     if a.kind == b.kind == 'executive_governance':
         return True  # Above: both issuer and named executive must match.
+    if (a.kind==b.kind=='cybersecurity_breach' and a.stage==b.stage=='reported_employee_data_disclosure'
+            and abs((left.published_at_utc-right.published_at_utc).total_seconds())<=7*86400):
+        separate_a={d['value'] for d in a.details if d['key']=='separate_incident'}
+        separate_b={d['value'] for d in b.details if d['key']=='separate_incident'}
+        if separate_a!=separate_b:return False
+        return True  # Same company/employee scope; unverified seller counts are not new facts.
     if event_family(a)=='capital_offering':
         instrument = _offering_instrument(a)
         if (a.kind==b.kind=='financing_plan' and not instrument and not _offering_instrument(b)
