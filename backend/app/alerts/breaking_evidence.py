@@ -692,7 +692,7 @@ def review_breaking(item: NewsItem, decision: AlertDecision, *, symbol_context: 
             else:
                 decision = decision.model_copy(update={"related_symbols": [s for s in decision.related_symbols if s in supported]})
     # AI chooses priority, but may not upgrade a plan/contract to closing or swap roles.
-    if not reason and decision.analysis_mode == "ai":
+    if not reason and fact is not None and decision.analysis_mode == "ai":
         prose = decision.new_fact_zh + "\n" + decision.fact_detail_zh
         if _money_claims(prose) - _money_claims(fact.quote):
             reason = "ai_unsupported_numeric_fact"
