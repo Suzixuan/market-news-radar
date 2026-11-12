@@ -35,7 +35,7 @@ SINGLE_EVENT_PROMPT = (
     "never-notified status. MATERIAL_UPDATE requires a real change against supplied prior facts. "
     "Do not invent prior notification or official confirmation. Media attribution is not a company denial/confirmation. "
     "Use BREAKING/MATERIAL_UPDATE only with sufficient supplied facts, REVIEW_PENDING when facts are insufficient, "
-    "Keep a concrete, source-anchored potentially material lead as REVIEW_PENDING even when confirmation is missing; "
+    "Return BREAKING (not REVIEW_PENDING) when the headline itself names a specific issuer action such as resigns, appointed, steps down, cuts or raises guidance, acquires, signs, terminates, settles, recalls, or files; missing confirmation belongs in uncertainty_zh, not in the action. Use REVIEW_PENDING only when the headline is a question, speculation, an unconfirmed rumor without a named action, or a stock-price narrative. "
     "explain the stated operating mechanism and the exact missing confirmation instead of defaulting to SILENT. "
     "A named contractual counterparty is not indirect merely because it is not the headline actor; "
     "a truncated counterparty identity stays unconfirmed. Completion, signing and approval are separate stages. "
