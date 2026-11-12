@@ -537,8 +537,21 @@ class AlertWorker:
         if decision.action in {'BREAKING','MATERIAL_UPDATE'} and self._recovery_time_state(item)=='unknown':
             # Do not widen the user's one-time history exclusion, or falsely archive
             # a potentially new fact. A precise source update can resolve this gap.
-            decision=decision.model_copy(update={'action':'REVIEW_PENDING',
-                'reason_if_not_pushed':'recovery_cutoff_time_unknown:source_date_has_no_publication_instant'})
+            # A date-only source cannot prove the publication instant; if the row was
+            # first collected after the approved recovery boundary, ship it as a lead
+            # and label the date uncertainty instead of parking it forever.
+            collected_after_cutoff = (
+                self.notification_recovery_cutoff_utc is not None
+                and item.persisted_at_utc is not None
+                and item.persisted_at_utc >= self.notification_recovery_cutoff_utc
+            )
+            if collected_after_cutoff:
+                extra = '来源只给出日期、未给出具体发布时间；具体时刻以原文为准。'
+                uncertainty = (decision.uncertainty_zh + ' ' + extra).strip() if decision.uncertainty_zh else extra
+                decision = decision.model_copy(update={'uncertainty_zh': uncertainty})
+            else:
+                decision=decision.model_copy(update={'action':'REVIEW_PENDING',
+                    'reason_if_not_pushed':'recovery_cutoff_time_unknown:source_date_has_no_publication_instant'})
         evaluation_finished = outcome.evaluation_finished_at or self.clock()
         evaluation_started = outcome.evaluation_started_at or evaluation_finished
         event_id: str | None = None
