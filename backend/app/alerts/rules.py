@@ -72,7 +72,7 @@ URGENT_RULES: tuple[UrgentRule, ...] = (
         "融资",
         "新增股权或债务融资",
         "发行、ATM、可转债或债务融资可能改变稀释、杠杆与资金安排，需要立即核对规模和条款。",
-        ((r"\bofferings?\b", r"\bat-the-market\b", r"\bATM (?:program|facility|offering)\b", r"\bconvertible (?:notes?|debt)\b", r"\bdebt financing\b", r"\bsenior notes?\b", r"\bbond offering\b"), (r"\bannounc(?:e|es|ed|ing)\b", r"\blaunch(?:es|ed|ing)?\b", r"\bpric(?:e|es|ed|ing)\b", r"\bfile(?:s|d|ing)?\b", r"\benter(?:s|ed|ing)?\b", r"\brais(?:e|es|ed|ing)\b", r"\bpropos(?:e|es|ed|ing)\b")),
+        ((r"\bofferings?\b", r"\bat-the-market\b", r"\bATM (?:program|facility|offering)\b", r"\bconvertible (?:notes?|debt)\b", r"\bdebt financing\b", r"\bsenior notes?\b", r"\bbond offering\b", r"\bbond issu(?:e|es|ance|ing)\b", r"\broadshow\b", r"\bnotes? issu(?:e|es|ance|ing)\b"), (r"\bannounc(?:e|es|ed|ing)\b", r"\blaunch(?:es|ed|ing)?\b", r"\bpric(?:e|es|ed|ing)\b", r"\bfile(?:s|d|ing)?\b", r"\benter(?:s|ed|ing)?\b", r"\brais(?:e|es|ed|ing)\b", r"\bpropos(?:e|es|ed|ing)\b", r"\bprice(?:s|d)?\b", r"\bbegins?\b")),
     ),
     UrgentRule(
         "bankruptcy_restructuring",
@@ -107,7 +107,14 @@ URGENT_RULES: tuple[UrgentRule, ...] = (
         "管理层",
         "CEO/CFO 离任或被免职",
         "核心高管突然离任或被免职可能改变治理、战略和财务执行。",
-        ((r"\bCEO\b", r"\bCFO\b", r"\bchief executive\b", r"\bchief financial officer\b"), (r"\bresign(?:s|ed|ing|ation)?\b", r"\bstep(?:s|ped|ping)? down\b", r"\bremov(?:e|es|ed|ing)\b", r"\bfir(?:e|es|ed|ing)\b", r"\bterminat(?:e|es|ed|ing)\b")),
+        ((r"\bCEO\b", r"\bCFO\b", r"\bchief executive\b", r"\bchief financial officer\b"), (r"\bresign(?:s|ed|ing|ation)?\b", r"\bstep(?:s|ped|ping)? down\b", r"\bremov(?:e|es|ed|ing)\b", r"\bfir(?:e|es|ed|ing)\b", r"\bterminat(?:e|es|ed|ing)\b", r"\boust(?:s|ed|ing)?\b", r"\bdepart(?:s|ed|ing|ure)?\b", r"\bexit(?:s|ed|ing)?\b", r"\bleav(?:e|es|ing)\b", r"\bstep(?:s|ped|ping)? aside\b", r"\breplac(?:e|es|ed|ing)\b")),
+    ),
+    UrgentRule(
+        "quarterly_results",
+        "财报",
+        "季度业绩大幅超预期或不及预期",
+        "季度业绩明显偏离预期会改变市场对近期盈利的判断；仅为例行披露且无预期差时不单独通知。",
+        ((r"\b(?:Q[1-4]|fiscal|first|second|third|fourth)[- ]?(?:quarter|q)?\b", r"\bquarterly\b", r"\bearnings\b", r"\bresults\b"), (r"\b(?:beats?|misses?|tops?|exceeds?|falls? short)\b",), (r"\b(?:estimat|expect|consensus|analyst)",)),
     ),
     UrgentRule(
         "regulatory_investigation",
@@ -217,7 +224,8 @@ class UrgentRuleEngine:
                            "contract_nonrenewal": "major_contract", "contract_agreement": "major_contract",
                            "acquisition_agreement": "merger_acquisition", "buyback_authorization": "material_buyback",
                            "project_cancelled": "data_center_delay_cancel", "project_execution": "data_center_delay_cancel", "court_order": "material_lawsuit",
-                           "investment_approval": "regulatory_investigation", "executive_governance": "executive_departure"}
+                           "investment_approval": "regulatory_investigation", "executive_governance": "executive_departure",
+                           "quarterly_results": "quarterly_results"}
                 rule_id = mapping.get(fact.kind)
                 rule = next((rule for rule in URGENT_RULES if rule.rule_id == rule_id), None)
                 if rule is None:
@@ -329,8 +337,13 @@ class UrgentRuleEngine:
         ):
             return False
         if rule.rule_id == "executive_departure" and not re.search(
-            r"\b(?:resign\w*|step\w* down|depart\w*|remov\w*|fir(?:es|ed|ing)|terminat\w*)\b",
+            r"\b(?:resign\w*|step\w* down|step\w* aside|depart\w*|remov\w*|fir(?:es|ed|ing)|"
+            r"terminat\w*|oust\w*|exit\w*|leav(?:e|es|ing)|replac\w*)\b",
             title, re.I,
+        ):
+            return False
+        if rule.rule_id == "quarterly_results" and not re.search(
+            r"\b(?:beats?|misses?|tops?|exceeds?|falls? short)\b", title, re.I,
         ):
             return False
         if rule.rule_id == "fda_regulatory_decision" and not re.search(
@@ -504,6 +517,24 @@ class UrgentRuleEngine:
         if re.search(r"\b(?:rating|ratings|credit|moody'?s|fitch|s&p global)\b", context, re.I):
             return False
         if re.search(r"\bguidance\b", context, re.I):
+            return True
+        # Headline forms such as "Nebius Lowers FY Outlook" / "Raises Full-Year
+        # Forecast" name the direction directly before outlook/forecast.
+        if re.search(
+            r"\b(?:lower(?:s|ed|ing)?|cut(?:s|ting)?|trim(?:s|med|ming)?|slash(?:es|ed|ing)?|"
+            r"rais(?:e|es|ed|ing)|lift(?:s|ed|ing)?|boost(?:s|ed|ing)?|hike(?:s|d|ing)?|"
+            r"reduc(?:e|es|ed|ing)|improv(?:e|es|ed|ing))\b"
+            r".{0,40}\b(?:outlook|forecast)\b",
+            context,
+            re.I,
+        ):
+            return True
+        if re.search(
+            r"\b(?:outlook|forecast)\b.{0,30}\b"
+            r"(?:lowered|cut|trimmed|slashed|raised|boosted|lifted|improved)\b",
+            context,
+            re.I,
+        ):
             return True
         return bool(
             re.search(
