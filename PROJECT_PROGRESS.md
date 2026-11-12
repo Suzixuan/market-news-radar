@@ -1,5 +1,13 @@
 # Market News Radar V1 — 项目进度
 
+## 2026-11-12 推送运行恢复（用户后续明确批准）
+
+- 已实际上线D盘v0.28.4-event-value-recovery.2/d49f099；后端与原worker、OpenD守护及故障守护任务入口迁D盘静默运行。Token与数字私聊目标已本机核验，不保存到仓库。
+- 用户确认固定恢复起点03:25:13.794713Z（北京时间11:25:13），此前历史只BASELINE入库留审、不自动补发；此后重大新变化正常处理，以后正常离线补采仍保留。不限日额，AI/日报关闭，UNKNOWN不重试。
+- Moomoo和华尔街见闻有新版实例成功取得；新增WSCN /3198789确已由新worker判断SILENT/no_watchlist_event_subject。没有通过重放旧闻或测试制造发送回执，当前重大新事件实发/手机送达仍待真实事件验证。
+- Alpaca/Finnhub密钥未恢复；源接口仍有瞬态超时，未证明在线P95。专项既有主体分类/原件自主取得等边界保留，不宣称全部问题解决。
+- 当前交接/回滚/真实快照：D:/MarketNewsRadar/operations/restart-20261112/RESTORE_HANDOFF.md、RESTORE_RECEIPT.json及rollback.ps1。144相关验证通过；任务定义前后保全，私密文件与数据库不进入Git。
+
 ## 2026-11-12 专项交付收口
 
 原任务书12类对抗、6项验收、10项交付已由当前源码和实际证据逐项复核，本轮源码与隔离专项交付完成。最终入口：D:/MNR-Recovery-20261110/special-audit-continued/human-review-fix/FINAL_DELIVERY.md；机器结果FINAL_ACCEPTANCE.json，独立审计FINAL_INDEPENDENT_COMPLETION_AUDIT.md。真人固定7例：无条件正例2/2可通知，条件LRCX不入召回分母；负例4个均无通知，其中2个内部主体分类仍失败。正文模块已按反馈窄改，兼容证明为14/15历史正文逐字一致、LRCX仅来源lead，不能沿用整文件未改说法。sender/guard仍未改变。0新增请求/AI/真实发送/部署；不宣称全类型召回、生产恢复或真实API时效通过，停止扩大工程。
