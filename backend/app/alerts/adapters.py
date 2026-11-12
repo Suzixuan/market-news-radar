@@ -18,6 +18,17 @@ from app.core.config import Settings
 AdapterFactory = Callable[..., DecisionAdapter]
 
 
+def _deepseek_adapter_factory(*, api_key, model, base_url):
+    from app.alerts.deepseek_adapter import DeepSeekDecisionAdapter
+
+    return DeepSeekDecisionAdapter(api_key=api_key, model=model, base_url=base_url)
+
+
+# Explicitly registered providers. Nothing is called unless settings enable AI,
+# name the provider/model and supply a key.
+DEFAULT_FACTORIES: Mapping[str, AdapterFactory] = {"deepseek": _deepseek_adapter_factory}
+
+
 @dataclass(frozen=True)
 class AdapterResolution:
     adapter: DecisionAdapter | None
@@ -43,7 +54,7 @@ def resolve_ai_adapter(
         return AdapterResolution(None, "ai_model_not_configured", provider, None)
     if settings.ai_api_key is None or not settings.ai_api_key.get_secret_value().strip():
         return AdapterResolution(None, "ai_api_key_not_configured", provider, model)
-    factory = dict(factories or {}).get(provider)
+    factory = {**DEFAULT_FACTORIES, **(factories or {})}.get(provider)
     if factory is None:
         return AdapterResolution(None, "ai_provider_adapter_not_installed", provider, model)
     try:
