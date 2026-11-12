@@ -668,9 +668,10 @@ def review_breaking(item: NewsItem, decision: AlertDecision, *, symbol_context: 
     # and its uncertainty text is required. Story de-duplication still applies.
     lead_bypass = (
         decision.action in NOTIFY
-        and decision.analysis_mode == "rule_fallback"
-        and bool(decision.rule_id)
+        and decision.analysis_mode in {"rule_fallback", "ai"}
+        and bool(decision.rule_id or decision.analysis_mode == "ai")
         and bool(decision.uncertainty_zh)
+        and bool(decision.new_fact_zh)
     )
     if fact is None or not fact.eligible:
         if not lead_bypass:
