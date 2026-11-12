@@ -1,5 +1,14 @@
 # Market News Radar — HANDOFF
 
+## 2026-11-13 02:05 交易员四段文案 + AI 放行链路打通（当前）
+
+- 用户要求按交易员视角写通知（发生了什么/为什么重要/几种可能/注意），说人话、禁术语、必须有"不等于"边界、推演带证伪条件，并给出九条判断契约（逐层举证、重要≠可交易、不许凑情景、分层预算、失败样本验收）。
+- 实测（直连 API，6 条真实新闻）：延迟 5.5–8.5 秒，843–1,192 token（均约 950），system prompt 缓存命中 256 token。按 2000 条/日推算约 190 万 token。
+- 实现：`deepseek_adapter.SINGLE_EVENT_PROMPT` 改为四段写作规则 + 禁用词表 + 强制"不等于"句 + 标题级事件判 BREAKING；`_render_ai_notice` 输出四段模板；`review_breaking` 对 `analysis_mode='ai'` 且带 uncertainty/new_fact 的决策放行（无 canonical fact 也可发）；修复 fact=None 时访问 `fact.quote` 的崩溃。预算 2000 次 / 250 万 token/日。
+- 上线链：`.28.14`（四段）→ `.28.15`（AI 放行）→ `.28.16`（标题级行动判 BREAKING）→ `.28.17`（None 保护），当前生产 `0.28.17-ai-none-guard.1`。真实样例：Nvidia CEO 辞职那条渲染出完整四段，含"不等于"边界与证伪条件。
+- 数据侧：Alpaca/Finnhub 凭据已补，三个源恢复（10 分钟入库 67 条，约为之前的 5 倍）。worker 重启后 AI 正常判定；积压约 398 条待核需跑 `operations/recall-fix-20261112/cleanup_pending.py` 才会重判（默认只处理新文章）。
+- 未完成：分层（L0 规则预筛 / L1 轻量判断 / L2 深度分析）尚未实现，当前每条候选都走同一 prompt；失败样本验收（9 类）未建立；规则路径（rule_fallback）仍是固定模板，未接 AI 文案。
+
 ## 2026-11-12 23:55 开启 AI 判断（当前）
 
 - 用户要求开 AI。发现三处阻塞：`resolve_ai_adapter` **从未注册任何 provider 工厂**（开了只会回 `ai_provider_adapter_not_installed`）；`launch.py` 里硬断言 `not settings.ai_enabled`（一开 AI worker 就崩）；`connect()` 无 `busy_timeout`，backend 写入时 worker 启动报 `database is locked`。分别在 `64a33ad`（注册 deepseek 工厂）、`7ff18b2`（连接等待 30 秒）、以及 launch.py 断言修正中处理。
