@@ -1,5 +1,11 @@
 # Market News Radar V1 — 项目进度
 
+## 2026-11-12 22:00 哨兵推送接手：三处真bug修复，实发4条（当前）
+
+- 当前生产`0.28.10-lead-analysis-fix.1`/`5ee9e45`，backend/worker 均在新 runtime 上运行。修复三项：规则缺 `lowers FY outlook`/`oust CEO`/`bond issuance roadshow` 写法；moomoo 日期精度新闻因跨恢复起点被永久判 unknown → 改为入库晚于起点即放行并标注日期不确定；规则兜底简析被清空 → 恢复 `reason_zh`。
+- 重评待核实发 4 条（GOOG 发债、NVDA 考虑罢免 CEO、NBIS EPS 超预期、NBIS 下调指引），msg173-176 全部 accepted。修复前模板无简析，新渲染已验证带简析。测试 10 失败/71 通过与基线一致，未新增回归。
+- 仍待做：评级/期权/Form4/涨跌播报的降噪分流；同事件多源合并；手机实收确认。AI 仍关闭。
+
 ## 2026-11-12 18:11 TSM已批准上线及真实补报（当前）
 
 - 当前生产v0.28.7-employee-disclosure-fix.1/83e1c5a，191运行文件hash一致；原后端/worker任务与有效新租约已核验，新版已处理新增真实新闻。888未变BASELINE及NVDA UNKNOWN原行保留。

@@ -1,5 +1,22 @@
 # Market News Radar — HANDOFF
 
+## 2026-11-12 22:05 线索三段式 + 降噪分流（当前）
+
+- 用户给出 TSM 事实通知样例，要求线索消息同格式。新增 `backend/app/alerts/lead_prose.py`：按 rule_id 提供 `大白话／潜在影响（推断）／后续推演` 三段，另含噪音分类。`_render_lead_notice` 改为「据{source}报道：原文标题 → 三段 → 初步提示 → 来源日期/首次入库/来源」，不再输出空简析。
+- 降噪分流：`policy.evaluate` 在 REVIEW_PENDING 且无可用事实时，对 `analyst_rating / options_activity / insider_filing / price_move / listing_notice` 直接判 `SILENT noise:*`，不再堆进待核。
+- 上线 `0.28.11-prose-noise-fix.1`/`32e6a65`；重评 122 条待核：49 条转 SILENT、73 条保留（55 无正文、17 动作阶段未识别、1 filing）。本轮 0 新增发送（4 条已在上一轮发出）。测试 10 失败/88 通过，失败集与基线一致。
+- 仍待：中文涨跌/评级（"Buy Call"）/产品发布/宏观期货等中文噪音尚未全覆盖；55 条无正文的源限制未解；线索事实句仍是原文标题，未做中文摘要（AI 关闭）。
+
+## 2026-11-12 22:00 接手哨兵推送：三处真bug修复并实发4条（当前）
+
+- 用户要求接手继续优化哨兵推送（及时、大白话、初步不怕错、暂不上AI）。诊断109条待核：大部分是评级/期权/内部人交易噪音，但发现三处真缺口：
+  1. `rules.py` 缺写法：`Nebius Lowers FY Outlook`（outlook 前直接跟 lowers 不在表内）、`Board to Oust CEO`（oust/exit 不在表内）、`Bond Issuance/Roadshow`（financing 不认），导入 `5a9281f`；
+  2. `worker.persist_outcome` 对 `_recovery_time_state=='unknown'` 一律打回 REVIEW_PENDING，而 moomoo 只有日期精度、区间跨恢复起点 → **全部 moomoo 新闻永久待核**；改为「入库时间晚于恢复起点则放行，只标日期不确定」，`99e44c7`；
+  3. `fallback_decision` 的 `why_it_matters_zh` 被清成空串，线索消息没有简析；恢复为 rule.reason_zh，`5ee9e45`。
+- 已上线 `0.28.10-lead-analysis-fix.1`（releases 目录 + deployment.json，backend/worker 重启并核验），运行时 API 版本一致。用 `operations/recall-fix-20261112/reeval_pending.py --execute` 重评待核，实发 4 条：GOOG 发债（msg173）、NVDA 考虑罢免CEO（msg174）、NBIS Q3 EPS 超预期（msg175）、NBIS 下调全年指引（msg176），全部 accepted、attempts=1。
+- 已发这4条是修复前的模板（无简析）；新代码渲染已验证带「简析」。未自动重发历史、未改历史消息、未开AI/新来源。测试：tg4+breaking 10失败/71通过，与 HEAD 基线完全一致。
+- 剩余：评级/期权/Form4/涨跌播报仍进待核（未做降噪分流）；同事件多源仍可能重复；真实手机实收待用户确认。
+
 ## 2026-11-12 18:11 TSM实发后交接（当前）
 
 - 用户批准83e1c5a及一条TSM补报后，已上线v0.28.7-employee-disclosure-fix.1，191文件校验一致，原任务及新worker租约有效；888未变BASELINE及NVDA UNKNOWN保留。未开AI/新来源或批量复评。
