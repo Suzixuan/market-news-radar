@@ -712,6 +712,9 @@ def review_breaking(item: NewsItem, decision: AlertDecision, *, symbol_context: 
     # AI's accepted action, priority, symbols and material increment remain authoritative.
     if lead_bypass and (fact is None or not fact.eligible):
         return decision, fact
+    if decision.analysis_mode == 'ai' and decision.new_fact_zh and decision.why_it_matters_zh:
+        # Keep the AI's own trader-facing wording; the canonical fact only rebinds evidence.
+        return decision, fact
     return decision.model_copy(update={"new_fact_zh": fact.headline, "fact_detail_zh": fact.headline,
                                       "why_it_matters_zh": evidence_analysis(fact,item=item), "uncertainty_zh": ""}), fact
 
@@ -774,10 +777,34 @@ def _render_lead_notice(item: NewsItem, decision: AlertDecision) -> str:
             f"{time_label}：{day}{zone_label}{acquisition}{timing}\n来源：{item.url}")
 
 
+def _render_ai_notice(item: NewsItem, decision: AlertDecision) -> str:
+    """Trader-facing four-part message written by the model, rebinding only evidence."""
+    symbols = "/".join(dict.fromkeys([*decision.primary_symbols, *decision.related_symbols]))
+    day = item.published_at_utc.astimezone(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d %H:%M %Z")
+    lag = ((item.persisted_at_utc or item.fetched_at_utc) - item.published_at_utc).total_seconds()
+    label = "已确认" if decision.status_label == "已确认" else "重大线索"
+    timing = ""
+    if lag > 900:
+        label += "（延迟发现）"
+        timing = "\n延迟发现／补采：此为较早发布的消息。"
+    sections = [f"【发生了什么】\n{decision.new_fact_zh}"]
+    if decision.why_it_matters_zh:
+        sections.append(f"【为什么重要】\n{decision.why_it_matters_zh}")
+    if decision.fact_detail_zh:
+        outlook = "\n\n".join(part.strip() for part in decision.fact_detail_zh.split("\n") if part.strip())
+        sections.append(f"【几种可能】\n\n{outlook}")
+    if decision.uncertainty_zh:
+        sections.append(f"【注意】\n{decision.uncertainty_zh}")
+    body = "\n\n".join(sections)
+    return (f"🟠 {symbols}｜{label}\n\n{body}\n\n原报道：{day}（美西）{timing}\n来源：{item.url}")
+
+
 def render_notice(item: NewsItem, decision: AlertDecision) -> str:
     checked, fact = review_breaking(item, decision)
     if checked.action not in NOTIFY:
         raise ValueError(checked.reason_if_not_pushed or "evidence_contract_required")
+    if checked.analysis_mode == 'ai' and checked.why_it_matters_zh:
+        return _render_ai_notice(item, checked)
     if fact is None or not fact.eligible:
         return _render_lead_notice(item, checked)
     icon, label = ("🔴", "重大突发") if checked.action == "BREAKING" else ("🟠", "重大更新")

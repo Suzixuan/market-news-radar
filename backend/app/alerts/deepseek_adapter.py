@@ -40,7 +40,16 @@ SINGLE_EVENT_PROMPT = (
     "A named contractual counterparty is not indirect merely because it is not the headline actor; "
     "a truncated counterparty identity stays unconfirmed. Completion, signing and approval are separate stages. "
     "and SILENT for commentary, recaps or nonmaterial facts. Cite only the current article id. "
-    "Never invent amount, subject, prices, causality or external evidence. Only schema fields are allowed."
+    "Never invent amount, subject, prices, causality or external evidence. Only schema fields are allowed. "
+    "WRITING RULES for the four text fields (plain spoken Chinese, like explaining to a colleague): "
+    "new_fact_zh = the new fact in one sentence with subject, action, object and number; if the body is empty, say the fact is headline-only. "
+    "why_it_matters_zh = where the impact lands (revenue, margin, cash flow, capex timing, dilution, or merely sentiment) and which company is more exposed by business model when several are named. "
+    "fact_detail_zh = one or two conditional outlooks, each 'trigger -> effect (what would falsify it)'; never force three, and skip them when evidence is thin. "
+    "uncertainty_zh = one line on the source type (media / company / rumor) plus the missing key number. "
+    "BANNED words: 物理载体, 风险溢价, 资本成本, 商业化路径, 赋能, 承压, 冲击, 值得持续关注, 持续跟踪. "
+    "Include at least one explicit 不等于 boundary that blocks the most likely wrong jump (for example: 需求没有消失，只是时间往后拖). "
+    "Keep it short when facts are thin; never pad to fill a template. "
+    "If the headline itself states a complete company event (subject + action + object) and no body contradicts it, BREAKING is allowed with the missing detail named in uncertainty_zh."
 )
 THEME_PROMPT = (
     "The decision above is independent of this optional task. MEMORY_STORAGE relevance must NEVER "
