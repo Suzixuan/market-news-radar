@@ -1,5 +1,11 @@
 # Market News Radar — HANDOFF
 
+## 2026-11-12 18:11 TSM实发后交接（当前）
+
+- 用户批准83e1c5a及一条TSM补报后，已上线v0.28.7-employee-disclosure-fix.1，191文件校验一致，原任务及新worker租约有效；888未变BASELINE及NVDA UNKNOWN保留。未开AI/新来源或批量复评。
+- TSM原outbox 6cb3a734...状态accepted，attempts1、message_id170、accepted10:11:44Z；审批正文逐字一致。使用原TelegramSender默认客户端，未重复NVDA脚本显式transport绕过代理的错误。手机实收未单独正式确认，不重发该条。
+- SPCX星链盲例仍未修复，不宣布全产品通过；新入库NVDA材料多为同一治理事件的市场反应，无新罢免完成事实，不能为增加条数放行。实际证据D:/MarketNewsRadar/operations/no-push-20261112-1753/RESULT.md及deployment-83e1c5a/VERIFIED.json；rollback-tsm.ps1仅恢复529运行包、保留真实库/账本。
+
 ## 2026-11-12 17:53 无推送根因返修（本地，未上线）
 
 - 生产仍529efe4/live；无新outbox，而非发送限额或停机。34待核为26缺正文、8动作/阶段未识别，日期边界不是这批的直接原因。NVDA用户确认未收到，UNKNOWN仍禁止重试。

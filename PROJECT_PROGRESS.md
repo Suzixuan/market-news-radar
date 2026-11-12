@@ -1,5 +1,11 @@
 # Market News Radar V1 — 项目进度
 
+## 2026-11-12 18:11 TSM已批准上线及真实补报（当前）
+
+- 当前生产v0.28.7-employee-disclosure-fix.1/83e1c5a，191运行文件hash一致；原后端/worker任务与有效新租约已核验，新版已处理新增真实新闻。888未变BASELINE及NVDA UNKNOWN原行保留。
+- 获准TSM /3198908通过原链发送1次，10:11:44Z Telegram API确认message_id170；完整正文与审批预览一致，包含大白话、条件影响、源时间和延迟。手机实收未单独正式确认。0新增来源请求/AI/测试；未发CRWV、未重试NVDA。
+- 本次发送链真实通过，自动召回仍未全面恢复：SPCX星链主体/时序盲例仍失败，其他待核不得一概视为不重要。证据D:/MarketNewsRadar/operations/no-push-20261112-1753/RESULT.md及deployment-83e1c5a/VERIFIED.json，回滚rollback-tsm.ps1保留账本回到529efe4。
+
 ## 2026-11-12 17:53 无推送再实查（当前本地返修）
 
 - 生产仍529efe4，采集与worker运行/live；无新outbox，只有NVDA UNKNOWN1次，用户明确未收到且不重试。34待核为26缺正文/8动作阶段未识别，没有日期边界待核；上轮上线不足以恢复全部重大通知。
