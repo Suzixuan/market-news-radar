@@ -55,9 +55,15 @@ class NotificationPolicy:
         checked, _ = review_breaking(item, outcome.decision,
                                     symbol_context=self.rules.watchlist.symbol_details)
         if checked.action == 'REVIEW_PENDING' and not outcome.ai_evaluated:
+            from app.alerts.lead_prose import noise_kind
+            noise = noise_kind(item.title)
             from app.alerts.breaking_evidence import extract_event
             fact = extract_event(item)
-            if fact and fact.reason in {'historical_or_hypothetical_financing',
+            if noise and not (fact and fact.eligible):
+                # Analyst notes, option activity, insider filings and price recaps
+                # are not company events; keep them out of the review backlog.
+                checked = checked.model_copy(update={'action': 'SILENT', 'reason_if_not_pushed': 'noise:' + noise})
+            elif fact and fact.reason in {'historical_or_hypothetical_financing',
                                          'quarterly_numbers_without_material_change',
                                          'forecast_or_interest_not_company_execution'}:
                 checked = checked.model_copy(update={'action': 'SILENT', 'reason_if_not_pushed': fact.reason})

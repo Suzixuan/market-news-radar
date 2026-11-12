@@ -754,13 +754,23 @@ def _render_lead_notice(item: NewsItem, decision: AlertDecision) -> str:
         label='重大事件线索（初步·补采）' if catchup else '重大事件线索（初步）'
         timing='\n补采取得：保留来源日期，具体披露时刻未知。' if catchup else ''
     lead_text = decision.fact_detail_zh or decision.new_fact_zh or item.title
-    prefix = '' if decision.why_it_matters_zh.startswith('大白话：') else '简析：'
-    analysis = f"\n\n{prefix}{decision.why_it_matters_zh}" if decision.why_it_matters_zh else ""
-    uncertainty = f"\n\n{decision.uncertainty_zh}" if decision.uncertainty_zh else ""
+    from app.alerts.lead_prose import lead_prose
+    plain, impact, outlook = lead_prose(decision.rule_id)
+    boundary = "初步提示：本条由规则自动识别，可能误判；金额、条款与阶段以原文为准。"
+    if item.provider_metadata.get('published_time_precision') == 'date':
+        boundary += " 来源只给出日期、未给出具体发布时间。"
+    first_seen = ''
+    if item.persisted_at_utc is not None:
+        first_seen = item.persisted_at_utc.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M（北京时间）")
+    body = (f"据{item.source}报道：{item.title}\n\n"
+            f"大白话：{plain}\n\n"
+            f"潜在影响（推断）：{impact}\n\n"
+            f"后续推演：{outlook}\n\n"
+            f"{boundary}")
     acquisition, offline = _acquisition_context(item)
     if offline:
         timing = '\n关机期间的重要更新：恢复采集后补获，并非刚刚发生。'
-    return (f"🟠 {symbols}｜{label}\n\n{lead_text}{analysis}{uncertainty}\n\n"
+    return (f"🟠 {symbols}｜{label}\n\n{body}\n\n"
             f"{time_label}：{day}{zone_label}{acquisition}{timing}\n来源：{item.url}")
 
 
