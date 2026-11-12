@@ -1,5 +1,12 @@
 # Market News Radar — HANDOFF
 
+## 2026-11-12 529efe4上线交接（当前）
+
+- 当前生产v0.28.6-recall-boundary-fix.1/529efe4，后端与原worker任务已运行，API版本、运行包190文件哈希、单worker租约和新增真实WSCN处理已实核。仅部署获准融资/日期修复，未改其他开关。
+- 886条未变版本BASELINE全部保留；恢复起点和delivery-control字节不变；UNKNOWN行及attempts=1未改。用户明确NVDA手机未收到，不得把这次上线批准理解为重发授权。未新发测试/历史消息，0付费AI及手动来源请求。
+- 部署初次worker被旧owner遗留租约拦截；核实旧PID已不存在后精确释放该owner租约，新worker取得新有效租约。没有关掉单实例保护或缩短TTL。保留首次失败日志。
+- 运行证据D:/MarketNewsRadar/operations/systemic-recall-audit-20261112/deployment-529efe4/VERIFIED.json；备份目录同处，含原任务、配置及SQLite快照。回滚脚本上级rollback-529efe4.ps1，只切回b53不还原旧数据库。重大新事件真实API/手机送达仍未验证，禁止写成全部通知能力验收通过。
+
 ## 2026-11-12 重大漏报系统复核（当前）
 
 - 实际运行b53f5b1/v0.28.5-governance-fix.1，D盘runtime与原任务静默启动；固定恢复起点的时刻未改变。已核验新worker处理新增真实WSCN材料，不宣称重大通知时效通过。

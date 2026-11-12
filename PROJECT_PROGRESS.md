@@ -1,5 +1,12 @@
 # Market News Radar V1 — 项目进度
 
+## 2026-11-12 已批准新增修复上线（当前）
+
+- 用户批准529efe4后，已部署v0.28.6-recall-boundary-fix.1。仅新增大额融资计划识别及恢复起点日期歧义/补时重评；AI关闭、不新增来源请求、不补历史或测试消息。API版本及运行包190个文件哈希与封存候选一致，原采集与单worker静默任务均运行。
+- 真实worker已处理切换后新入库WSCN /3198965、/3198962等；886条相同版本BASELINE保持不变，原NVDA UNKNOWN仍1次尝试、0回执。用户明确手机未收到，已记录，不授权重试或补发。
+- 切换时旧worker进程已退出而租约尚未过期，新worker初次启动被安全拦截；验证旧owner进程不存在后只释放该旧租约，原单实例保护保留。新worker新owner及有效心跳已核对。
+- 上线证据D:/MarketNewsRadar/operations/systemic-recall-audit-20261112/deployment-529efe4/VERIFIED.json；回滚rollback-529efe4.ps1回到b53，保留库/账本/起点。真实重大新事件Telegram确认仍未通过，不能把版本切换当成手机送达验收；其他既有覆盖和网络限制仍保留。
+
 ## 2026-11-12 重大漏报系统复核（当前）
 
 - 用户批准的NVDA治理修复b53f5b1已上线v0.28.5-governance-fix.1；公司/高管查询与结构事实补齐，复用原限流、规则和outbox。API版本及新worker处理新增WSCN材料已实核。
