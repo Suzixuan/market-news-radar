@@ -204,6 +204,7 @@ class AlertWorker:
         muted_tickers: Iterable[str] = (),
         recap_guard_enabled: bool = False,
         event_evidence_enabled: bool = False,
+        notification_recovery_cutoff_utc: datetime | None = None,
     ) -> None:
         self.news_db_path = Path(news_db_path)
         self.store = store
@@ -225,10 +226,19 @@ class AlertWorker:
         self.muted_tickers = normalize_tickers(muted_tickers)
         self.recap_guard_enabled = recap_guard_enabled
         self.event_evidence_enabled = event_evidence_enabled
+        if notification_recovery_cutoff_utc is not None and notification_recovery_cutoff_utc.utcoffset() is None:
+            raise ValueError('notification recovery cutoff must include timezone')
+        self.notification_recovery_cutoff_utc = notification_recovery_cutoff_utc
         self._scan_evidence: list[NewsItem] | None = None
         self._rule_cache: dict[tuple[str, str], RuleAssessment] = {}
         self._resolved_event_ids: dict[tuple[str, str], str] = {}
         self._last_observation_count = -1
+
+    def _recovery_history(self, item: NewsItem) -> bool:
+        # A fixed, explicitly approved boundary after loss of the delivery ledger.
+        # It never advances on reboot and is not a rolling news-age filter.
+        return (self.notification_recovery_cutoff_utc is not None
+                and (item.source_updated_at_utc or item.published_at_utc) < self.notification_recovery_cutoff_utc)
 
     async def scan_once(self, *, limit: int | None = None, deliver_callback=None, max_ai_evaluations: int | None = None) -> dict[str, int | str]:
         started = perf_counter()
@@ -240,6 +250,8 @@ class AlertWorker:
             if limit is None
             else list_news_items(self.news_db_path, limit=limit)
         )
+        if self.notification_recovery_cutoff_utc is not None and not self.store.baseline_complete():
+            self.store.establish_baseline([])
         if not self.store.baseline_complete():
             return {
                 "baseline": self.store.establish_baseline(
@@ -264,9 +276,12 @@ class AlertWorker:
         would_send = 0
         deduped = 0
         versions = self.store.article_versions()
+        history = [item for item in items if item.id not in versions and self._recovery_history(item)]
+        if history:
+            self.store.establish_baseline(history)
         if self.event_evidence_enabled:
             self._scan_evidence = items
-        pending = [item for item in items if versions.get(item.id) != item.content_version()]
+        pending = [item for item in items if versions.get(item.id) != item.content_version() and not self._recovery_history(item)]
         pending.sort(key=lambda item: (item.provider_metadata.get("mnr_collection_mode") not in {"startup_catchup","historical_backfill"}, item.source_updated_at_utc or item.published_at_utc,
                                        item.persisted_at_utc or item.fetched_at_utc), reverse=True)
         fast = {}
@@ -476,6 +491,9 @@ class AlertWorker:
         )
 
     def persist_outcome(self, item: NewsItem, outcome: PolicyOutcome) -> str | None:
+        if self._recovery_history(item):
+            self.store.establish_baseline([item])
+            return None
         from app.alerts.breaking_evidence import review_breaking
         context = self.policy.rules.watchlist.symbol_details if self.policy else self.decisions.symbol_context
         decision, _ = review_breaking(item, outcome.decision, symbol_context=context)

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from datetime import datetime
 from typing import Any, Literal
 
 import yaml
@@ -110,6 +111,7 @@ class Settings(BaseSettings):
     news_recap_guard_enabled: bool = False
     news_acquisition_guard_enabled: bool = False
     news_event_evidence_enabled: bool = False
+    notification_recovery_cutoff_utc: datetime | None = None
     alert_state_path: Path = PROJECT_ROOT / "data" / "alert-state.sqlite"
     collector_state_path: Path | None = None
     alert_scan_interval_seconds: float = 15.0

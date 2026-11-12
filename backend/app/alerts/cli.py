@@ -143,6 +143,7 @@ def _worker(settings: Settings, store: AlertStore) -> AlertWorker:
         muted_tickers=settings.telegram_market_mute_tickers,
         recap_guard_enabled=settings.news_recap_guard_enabled,
         event_evidence_enabled=settings.news_event_evidence_enabled,
+        notification_recovery_cutoff_utc=settings.notification_recovery_cutoff_utc,
     )
 
 
@@ -221,7 +222,8 @@ async def run_headless(
     # worker must first complete its bounded startup backfill; otherwise those
     # historical rows look new and may create a cold-start notification burst.
     if sync is None and not store.baseline_complete():
-        store.establish_baseline(list_all_news_items_for_alerts(settings.database_path))
+        store.establish_baseline([] if settings.notification_recovery_cutoff_utc is not None
+                                 else list_all_news_items_for_alerts(settings.database_path))
     rounds = 0
     started = perf_counter()
     def lifecycle(event: str, **fields: Any) -> None:
