@@ -1,5 +1,11 @@
 # Market News Radar V1 — 项目进度
 
+## 2026-11-13 00:05 AI 判断已开启并完成首轮积压清理（当前）
+
+- 当前生产`0.28.13-db-lock-fix.1`/`7ff18b2`，AI（deepseek-flash）已真实调用。修三处阻塞：未注册 provider 工厂、launch.py 硬断言"AI必须关闭"、连接无 busy_timeout 导致启动时 database is locked。
+- 预算 300 次/80 万 token/日，超时 20 秒、并发 1。首轮 AI 重评 110 条积压：74 条判 SILENT、36 条保留待核，**0 条 BREAKING**——AI 偏保守，只有标题无正文的条目一律要求"事实充分"才放行。
+- 仍待：放宽 prompt 让"标题即完整事件"可判 BREAKING 并标注不确定性；观察误报；Alpaca/Finnhub key 仍空。
+
 ## 2026-11-12 22:00 哨兵推送接手：三处真bug修复，实发4条（当前）
 
 - 当前生产`0.28.10-lead-analysis-fix.1`/`5ee9e45`，backend/worker 均在新 runtime 上运行。修复三项：规则缺 `lowers FY outlook`/`oust CEO`/`bond issuance roadshow` 写法；moomoo 日期精度新闻因跨恢复起点被永久判 unknown → 改为入库晚于起点即放行并标注日期不确定；规则兜底简析被清空 → 恢复 `reason_zh`。

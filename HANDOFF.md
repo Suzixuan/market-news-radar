@@ -1,5 +1,13 @@
 # Market News Radar — HANDOFF
 
+## 2026-11-12 23:55 开启 AI 判断（当前）
+
+- 用户要求开 AI。发现三处阻塞：`resolve_ai_adapter` **从未注册任何 provider 工厂**（开了只会回 `ai_provider_adapter_not_installed`）；`launch.py` 里硬断言 `not settings.ai_enabled`（一开 AI worker 就崩）；`connect()` 无 `busy_timeout`，backend 写入时 worker 启动报 `database is locked`。分别在 `64a33ad`（注册 deepseek 工厂）、`7ff18b2`（连接等待 30 秒）、以及 launch.py 断言修正中处理。
+- 配置：`MNR_AI_ENABLED/MNR_AI_EVALUATION_ENABLED=true`，provider `deepseek`，model `deepseek-flash`（适配器只认这一个），每日上限 **300 次 / 80 万 token**，超时 20 秒、并发 1。key 由用户在 `private/runtime.env` 自行填写，未进入仓库或对话。
+- 上线 `0.28.13-db-lock-fix.1`/`7ff18b2`。实测 AI 已真实调用：worker 侧对宏观表态/期货播报判 SILENT、对评论判 REVIEW_PENDING，判断理由合理。用 AI 重评 109 条积压（脚本 `operations/recall-fix-20261112/`，消耗约 175 次调用/6 万 token）。
+- 注意：备份/重评脚本必须显式带 AI 环境变量，否则跑在 AI 关闭状态（本轮踩过）。
+- 仍待：AI prompt 偏保守（要求"事实充分"才 BREAKING），对只有标题的文章倾向 REVIEW_PENDING；后续可调成"标题即完整事件时判 BREAKING 并标注不确定性"，需观察误报。
+
 ## 2026-11-12 22:05 线索三段式 + 降噪分流（当前）
 
 - 用户给出 TSM 事实通知样例，要求线索消息同格式。新增 `backend/app/alerts/lead_prose.py`：按 rule_id 提供 `大白话／潜在影响（推断）／后续推演` 三段，另含噪音分类。`_render_lead_notice` 改为「据{source}报道：原文标题 → 三段 → 初步提示 → 来源日期/首次入库/来源」，不再输出空简析。
