@@ -884,6 +884,10 @@ def queued_message_error(item: NewsItem, decision: AlertDecision, message: str) 
     checked, fact = review_breaking(item, decision)
     if checked.action not in NOTIFY:
         return checked.reason_if_not_pushed or "evidence_contract_required"
+    if checked.analysis_mode == "ai" and checked.why_it_matters_zh:
+        if message != _render_ai_notice(item, checked):
+            return "queued_text_not_current_evidence_render"
+        return None
     if fact is None or not fact.eligible:
         # Preliminary rule-level lead: there is no canonical fact, so the queued
         # text must match the lead template exactly instead of a fact render.
