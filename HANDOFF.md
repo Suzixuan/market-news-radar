@@ -1,5 +1,15 @@
 # Market News Radar — HANDOFF
 
+## 2026-11-13 21:45 事实核验与纠错闭环（当前）
+
+- 用户抽查 ORCL「160 亿美元/GW」通知不合格，指出三个上游缺陷：旧事实当新事实、示例经济模型当新合同、成本加成推导错误。按此建闭环：
+  - **事实规则**（`0.28.32`）：payload prompt 加「媒体复述旧披露不算新事实 / 单位经济模型不是合同 / 成本加成维持毛利率是转嫁有效 / 声称缺指标前先查已有披露」；`previous_facts` 带首次观察日期。
+  - **独立审查**（`0.28.33`）：`independent_review.py` 第二道模型重读原文，逐项挑错并给原文证据；只改发不发（downgrade→SILENT，needs_evidence→REVIEW_PENDING）。
+  - **纠错记忆**（`0.28.34`）：`judgement_log` + `fact_verification` 两表，保存原判断、审查结论、事实结构化记录。
+- 六条真实案例验收：ORCL、CRWV 股价播报、TSLA 合并传闻、META 绿钢协议被纠正；QCOM 数据中心战略、LRCX 设备销售保持正确。证据：`operations/recall-fix-20261112/ACCEPTANCE_2026-11-13.md`。
+- 成本：审查仅对 BREAKING 触发，约 700 token/次，每天增量 1–2 元。
+- 边界：`fact_verification` 的金额/单位字段暂空；人工标注未做统计面板；生产发送与历史消息保持冻结。
+
 ## 2026-11-13 17:40 AI Engine 五步 + 外部校准（当前）
 
 - 用户给出 2026-10-19 的 AI Engine 原始设计，指出当前实现只是「AI 写文案」。按该设计分五步落地：
