@@ -125,6 +125,21 @@ class ScreenResult(BaseModel):
     one_line: str = ''
 
 
+SAME_EVENT_PROMPT = (
+    "判断下面两段新闻事实是不是同一件事。只比较事件本质：主体、动作、对象、阶段。"
+    "同一事件的不同说法（换了媒体、补了数字、语气不同）算同一件事；"
+    "主体相同但动作或对象不同（例如辞职 vs 回购、签约 vs 违约）算不同事件；"
+    "同一事件的后续新阶段（例如从达成协议到完成交割）算不同事件。"
+    '只输出 JSON：{"same":true|false,"reason":"一句话"}'
+)
+
+
+class SameEventResult(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    same: bool
+    reason: str = ''
+
+
 class DeepSeekDecisionAdapter:
     def __init__(self, *, api_key: SecretStr, model: str, base_url: str | None = None,
                  client: httpx.AsyncClient | None = None, theme_enabled: bool = False,
@@ -250,6 +265,42 @@ class DeepSeekDecisionAdapter:
                                 int(usage.get("completion_tokens", 0)))
             content = data["choices"][0]["message"]["content"]
             return ScreenResult.model_validate(json.loads(content)).model_dump()
+        finally:
+            if owns_client:
+                await client.aclose()
+
+    async def same_event(self, new_fact: str, prior_facts: list[str]) -> bool:
+        """Ask the model whether two written facts describe the same event (~150 tokens)."""
+        if not new_fact or not prior_facts:
+            return False
+        request = {
+            'model': MODEL,
+            'messages': [
+                {'role': 'system', 'content': SAME_EVENT_PROMPT + '\nJSON schema: '
+                                 + json.dumps(SameEventResult.model_json_schema(), ensure_ascii=False)},
+                {'role': 'user', 'content': json.dumps({'new': new_fact, 'prior': prior_facts[:3]},
+                                                       ensure_ascii=False)},
+            ],
+            'max_tokens': 120,
+            'temperature': 0.0,
+            'response_format': {'type': 'json_object'},
+        }
+        owns_client = self.client is None
+        client = self.client or httpx.AsyncClient(timeout=25)
+        try:
+            response = await client.post(ENDPOINT, headers={'Authorization': 'Bearer ' + self.key.get_secret_value()},
+                                         json=request)
+            if response.status_code != 200:
+                return False
+            data = response.json()
+            usage = data.get('usage') or {}
+            if self.usage_sink:
+                self.usage_sink('same_event', int(usage.get('prompt_tokens', 0)),
+                                int(usage.get('completion_tokens', 0)))
+            content = data['choices'][0]['message']['content']
+            return bool(SameEventResult.model_validate(json.loads(content)).same)
+        except Exception:
+            return False
         finally:
             if owns_client:
                 await client.aclose()

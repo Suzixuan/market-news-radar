@@ -537,6 +537,15 @@ class AlertWorker:
             )
         ai_finished = self.clock()
         decision = outcome.decision
+        if decision.action == 'BREAKING' and self.decisions.available:
+            try:
+                duplicate = await self._ai_recent_duplicate(item, decision)
+                if duplicate:
+                    decision = decision.model_copy(update={
+                        'action': 'SILENT',
+                        'reason_if_not_pushed': 'duplicate_event_ai:' + duplicate})
+            except Exception:
+                logging.getLogger(__name__).info('same-event check unavailable')
         if (self.decisions.available and decision.action in {'BREAKING', 'MATERIAL_UPDATE'}
                 and decision.analysis_mode == 'rule_fallback'):
             # The rule decided to notify; let the model write the trader-facing copy so
@@ -590,7 +599,8 @@ class AlertWorker:
         from app.alerts.breaking_evidence import review_breaking
         context = self.policy.rules.watchlist.symbol_details if self.policy else self.decisions.symbol_context
         decision, _ = review_breaking(item, outcome.decision, symbol_context=context)
-        if decision.action == 'BREAKING':
+        if decision.action == 'BREAKING' and not self.decisions.available:
+            # AI unavailable: fall back to the coarse company anchor.
             duplicate_of = self._recent_duplicate(item, decision)
             if duplicate_of:
                 decision = decision.model_copy(update={
@@ -661,6 +671,41 @@ class AlertWorker:
             novelty=outcome.novelty,
             muted_tickers=self.muted_tickers,
         )
+
+    async def _ai_recent_duplicate(self, item: NewsItem, decision: AlertDecision) -> str | None:
+        """Ask the model whether this fact repeats an event already sent to the user.
+
+        Company-anchored string matching either misses the same event written differently
+        or suppresses a genuinely different event from the same company; the model reads
+        both written facts instead.
+        """
+        symbols = set(decision.primary_symbols or ())
+        if not symbols:
+            return None
+        adapter = getattr(self.decisions, 'adapter', None)
+        if adapter is None or not hasattr(adapter, 'same_event'):
+            return None
+        cutoff = (self.clock() - timedelta(hours=24)).isoformat()
+        with self.store.connect() as db:
+            rows = db.execute(
+                "SELECT id, decision_json FROM outbox WHERE channel='telegram' "
+                "AND status IN ('accepted', 'pending', 'sending') AND created_at_utc>=?",
+                (cutoff,)).fetchall()
+        priors = []
+        for row in rows:
+            try:
+                prior = json.loads(row['decision_json'] or '{}')
+            except (TypeError, ValueError):
+                continue
+            if not (symbols & set(prior.get('primary_symbols') or ())):
+                continue
+            fact = (prior.get('new_fact_zh') or '').strip()
+            if fact:
+                priors.append((str(row['id']), fact))
+        if not priors:
+            return None
+        same = await adapter.same_event(decision.new_fact_zh or item.title, [fact for _, fact in priors])
+        return priors[0][0][:12] if same else None
 
     def _recent_duplicate(self, item: NewsItem, decision: AlertDecision) -> str | None:
         """One BREAKING per company per 12h.
