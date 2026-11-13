@@ -51,14 +51,18 @@ class NotificationPolicy:
                     outcome = replace(outcome, decision=checked.decision)
             except Exception:
                 logging.getLogger(__name__).warning('semantic_guard_unavailable_original_preserved')
-        from app.alerts.breaking_evidence import review_breaking
+        from app.alerts.breaking_evidence import extract_event, review_breaking
         checked, _ = review_breaking(item, outcome.decision,
                                     symbol_context=self.rules.watchlist.symbol_details)
-        if checked.action == 'REVIEW_PENDING' and not outcome.ai_evaluated:
-            from app.alerts.lead_prose import noise_kind
-            noise = noise_kind(item.title)
-            from app.alerts.breaking_evidence import extract_event
-            fact = extract_event(item)
+        from app.alerts.lead_prose import noise_kind
+        noise = noise_kind(item.title)
+        fact = extract_event(item)
+        if noise and checked.action in {'BREAKING', 'MATERIAL_UPDATE'} and not (fact and fact.eligible):
+            # Insider filings, analyst notes, option activity and price recaps are
+            # declarations or commentary, not company events. A filing that merely
+            # announces an intention must not ship as breaking news.
+            checked = checked.model_copy(update={'action': 'SILENT', 'reason_if_not_pushed': 'noise:' + noise})
+        elif checked.action == 'REVIEW_PENDING' and not outcome.ai_evaluated:
             if noise and not (fact and fact.eligible):
                 # Analyst notes, option activity, insider filings and price recaps
                 # are not company events; keep them out of the review backlog.
