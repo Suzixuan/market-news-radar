@@ -432,8 +432,6 @@ class AlertWorker:
             # L1: a title-only row costs ~250 tokens to screen instead of ~950 to analyse.
             try:
                 from app.alerts.decision import build_decision_payload, review_pending
-                from app.alerts.policy import PolicyOutcome
-                from app.alerts.rules import RuleAssessment
                 watch = self.policy.rules.watchlist.symbol_details if self.policy else self.decisions.symbol_context
                 payload = build_decision_payload(item, previous_facts=previous, symbol_context=watch)
                 screen = await self.decisions.adapter.screen_news(payload)
