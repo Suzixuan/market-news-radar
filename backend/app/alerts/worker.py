@@ -663,58 +663,29 @@ class AlertWorker:
         )
 
     def _recent_duplicate(self, item: NewsItem, decision: AlertDecision) -> str | None:
-        """Same-EVENT suppression, across companies.
+        """One BREAKING per company per 12h.
 
-        One market event (a CEO exit, a sector policy) fans out into many articles
-        naming different tickers. AI decisions carry no shared event id, so compare
-        the headline against what was already queued/sent in the window and keep one
-        message per event. MATERIAL_UPDATE is exempt at the caller.
+        Headline similarity across providers is unreliable (same event scores 0.27-0.33),
+        so use the company as the event anchor. A genuine follow-up arrives as
+        MATERIAL_UPDATE, which the caller exempts.
         """
         symbols = set(decision.primary_symbols or ())
+        if not symbols:
+            return None
         cutoff = (self.clock() - timedelta(hours=12)).isoformat()
         with self.store.connect() as db:
             rows = db.execute(
                 "SELECT id, decision_json FROM outbox WHERE channel='telegram' "
                 "AND status IN ('accepted', 'pending', 'sending') AND created_at_utc>=?",
                 (cutoff,)).fetchall()
-        if not rows:
-            return None
-        from app.services.moomoo_body import similarity as _headline_similarity
         for row in rows:
             try:
                 prior = json.loads(row['decision_json'] or '{}')
             except (TypeError, ValueError):
                 continue
-            prior_ids = prior.get('evidence_ids') or []
-            prior_articles = list_news_items_by_ids(self.news_db_path, prior_ids) if prior_ids else []
-            if not prior_articles:
-                # No source bound to the queued row: fall back to the company window.
-                if symbols & set(prior.get('primary_symbols') or ()):
-                    return str(row['id'])[:12]
-                continue
-            # Same story even when different companies are named.
-            if _headline_similarity(item.title, prior_articles[0].title) >= 0.40:
+            if symbols & set(prior.get('primary_symbols') or ()):
                 return str(row['id'])[:12]
         return None
-
-    def _same_event_history(self, item: NewsItem, *, hours: int = 48, limit: int = 5) -> list[str]:
-        """Earlier articles about the same event, so the model judges the latest stage."""
-        from app.services.moomoo_body import similarity
-        since = item.published_at_utc - timedelta(hours=hours)
-        candidates = list_news_items(self.news_db_path, since=since, limit=300)
-        scored = []
-        for candidate in candidates:
-            if candidate.id == item.id:
-                continue
-            score = similarity(item.title, candidate.title)
-            if score >= 0.40:
-                scored.append((score, candidate))
-        scored.sort(key=lambda pair: pair[1].published_at_utc, reverse=True)
-        lines = []
-        for _, candidate in scored[:limit]:
-            stamp = candidate.published_at_utc.astimezone(timezone.utc).strftime('%m-%d %H:%M UTC')
-            lines.append(f'[{stamp}] {candidate.title}')
-        return lines
 
     def _prior_story_evidence(
         self,
