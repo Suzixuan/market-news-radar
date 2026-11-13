@@ -104,6 +104,22 @@ class NotificationPolicy:
         from app.alerts.breaking_evidence import extract_event
         fact = extract_event(item)
         if assessment.is_critical and fact and fact.eligible :
+            # The rule is a fast lane, not the final judge: when the model is available
+            # it decides whether this fact is worth a phone notification.
+            if self.ai.available:
+                critical_item = item.model_copy(update={"related_symbols": list(dict.fromkeys([
+                    *item.related_symbols, *assessment.candidate_symbols]))})
+                critical_result = await self.ai.evaluate_with_status(
+                    critical_item, previous_facts=previous_facts)
+                critical_decision = critical_result.decision
+                if (critical_decision.analysis_mode == 'ai'
+                        and critical_decision.action in {'BREAKING', 'MATERIAL_UPDATE', 'SILENT', 'REVIEW_PENDING'}):
+                    if critical_decision.action in {'BREAKING', 'MATERIAL_UPDATE'} and novelty is not None and novelty.is_material_update:
+                        critical_decision = critical_decision.model_copy(
+                            update={'action': 'MATERIAL_UPDATE',
+                                    'material_change_from_previous': novelty.reason})
+                    return PolicyOutcome(critical_decision, assessment,
+                                         ai_evaluated=True, novelty=novelty)
             decision = self.rules.fallback_decision(item, assessment, ai_reason="")
             if novelty is not None and novelty.is_material_update:
                 decision = decision.model_copy(update={"action": "MATERIAL_UPDATE", "material_change_from_previous": novelty.reason})

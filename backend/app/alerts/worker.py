@@ -428,6 +428,12 @@ class AlertWorker:
         except Exception:
             logging.getLogger(__name__).warning('title-only body recovery failed; original item kept')
         previous = self.store.previous_facts(item.related_symbols)
+        try:
+            prior_story = self._same_event_history(item, hours=48, limit=5)
+            if prior_story:
+                previous = [*previous, *prior_story]
+        except Exception:
+            logging.getLogger(__name__).info('same-event history unavailable; continuing')
         if self.decisions.available and not (item.raw_text or '').strip():
             # L1: a title-only row costs ~250 tokens to screen instead of ~950 to analyse.
             try:
@@ -689,6 +695,25 @@ class AlertWorker:
             if _headline_similarity(item.title, prior_articles[0].title) >= 0.40:
                 return str(row['id'])[:12]
         return None
+
+    def _same_event_history(self, item: NewsItem, *, hours: int = 48, limit: int = 5) -> list[str]:
+        """Earlier articles about the same event, so the model judges the latest stage."""
+        from app.services.moomoo_body import similarity
+        since = item.published_at_utc - timedelta(hours=hours)
+        candidates = list_news_items(self.news_db_path, since=since, limit=300)
+        scored = []
+        for candidate in candidates:
+            if candidate.id == item.id:
+                continue
+            score = similarity(item.title, candidate.title)
+            if score >= 0.40:
+                scored.append((score, candidate))
+        scored.sort(key=lambda pair: pair[1].published_at_utc, reverse=True)
+        lines = []
+        for _, candidate in scored[:limit]:
+            stamp = candidate.published_at_utc.astimezone(timezone.utc).strftime('%m-%d %H:%M UTC')
+            lines.append(f'[{stamp}] {candidate.title}')
+        return lines
 
     def _prior_story_evidence(
         self,

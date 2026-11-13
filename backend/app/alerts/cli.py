@@ -286,7 +286,9 @@ async def run_headless(
                     "session": round_session,
                 }
             else:
-                scan_result = await worker.scan_once(deliver_callback=deliver_ready, max_ai_evaluations=1)
+                # Widen AI coverage so rule-missed candidates are actually screened; the daily
+                # budget authorizer still caps total spend.
+                scan_result = await worker.scan_once(deliver_callback=deliver_ready, max_ai_evaluations=20)
             batch_limit = 5 if settings.telegram_market_daily_limit is None else settings.telegram_market_daily_limit
             deliveries = [*immediate_deliveries, *await drain_due_deliveries(worker, limit=batch_limit, renew_lease=renew_delivery_lease)]
             delivery = deliveries[0]
