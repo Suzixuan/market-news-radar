@@ -974,6 +974,10 @@ class AlertWorker:
                 return later_reason
             if fact and fact.kind == "service_outage" and source.published_at_utc < self.recovery_started_at:
                 return "recovered_outage_current_status_unknown"
+            from app.alerts.notice_guard import notice_quality_error
+            quality = notice_quality_error(queued.message_text or "", analysis_mode=checked.analysis_mode)
+            if quality:
+                return "quality:" + quality
             return queued_message_error(source, checked, queued.message_text)
         except Exception:
             return "source_or_decision_binding_unavailable"
