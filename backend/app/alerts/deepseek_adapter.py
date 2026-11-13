@@ -254,7 +254,8 @@ class DeepSeekDecisionAdapter:
             if owns_client:
                 await client.aclose()
 
-    async def evaluate_news(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:        self.last_audit = {"article_id": payload["article"]["id"], "theme_enabled": self.theme_enabled}
+    async def evaluate_news(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
+        self.last_audit = {"article_id": payload["article"]["id"], "theme_enabled": self.theme_enabled}
         body = self.body(payload)
         encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
         if len(encoded) > MAX_BODY_BYTES:
