@@ -515,6 +515,23 @@ class AlertWorker:
             )
         ai_finished = self.clock()
         decision = outcome.decision
+        if (self.decisions.available and decision.action in {'BREAKING', 'MATERIAL_UPDATE'}
+                and decision.analysis_mode == 'rule_fallback'):
+            # The rule decided to notify; let the model write the trader-facing copy so
+            # a bond issue or a split reads like an event, not like a template.
+            try:
+                upgrade = await self.decisions.evaluate_with_status(item, previous_facts=previous)
+                better = upgrade.decision
+                if better.analysis_mode == 'ai' and better.why_it_matters_zh:
+                    decision = decision.model_copy(update={
+                        'new_fact_zh': better.new_fact_zh or decision.new_fact_zh,
+                        'why_it_matters_zh': better.why_it_matters_zh,
+                        'fact_detail_zh': better.fact_detail_zh or decision.fact_detail_zh,
+                        'uncertainty_zh': better.uncertainty_zh or decision.uncertainty_zh,
+                        'analysis_mode': 'ai',
+                    })
+            except Exception:
+                logging.getLogger(__name__).warning('rule copy upgrade failed; template kept')
         if (self.event_evidence_enabled and decision.action=='REVIEW_PENDING'
                 and decision.reason_if_not_pushed=='fact_gap:subject_action_object_or_stage_unresolved'):
             filing=item.filing_type or (match[1] if (match:=re.search(r'\|\s*(424B5|425|8-K|FWP)\s*:',item.title,re.I)) else None)
