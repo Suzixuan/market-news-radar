@@ -583,7 +583,7 @@ class AlertWorker:
         from app.alerts.breaking_evidence import review_breaking
         context = self.policy.rules.watchlist.symbol_details if self.policy else self.decisions.symbol_context
         decision, _ = review_breaking(item, outcome.decision, symbol_context=context)
-        if decision.action in {'BREAKING', 'MATERIAL_UPDATE'} and decision.analysis_mode == 'ai':
+        if decision.action == 'BREAKING':
             duplicate_of = self._recent_duplicate(item, decision)
             if duplicate_of:
                 decision = decision.model_copy(update={
@@ -656,34 +656,37 @@ class AlertWorker:
         )
 
     def _recent_duplicate(self, item: NewsItem, decision: AlertDecision) -> str | None:
-        """A same-company re-report of an already-sent event is not a new notification.
+        """Same-EVENT suppression, across companies.
 
-        AI decisions carry no canonical fact, so the event id differs per article and
-        the story gate cannot collapse them. Compare the written fact against what was
-        already sent for the same company in the window.
+        One market event (a CEO exit, a sector policy) fans out into many articles
+        naming different tickers. AI decisions carry no shared event id, so compare
+        the headline against what was already queued/sent in the window and keep one
+        message per event. MATERIAL_UPDATE is exempt at the caller.
         """
         symbols = set(decision.primary_symbols or ())
-        if not symbols:
-            return None
         cutoff = (self.clock() - timedelta(hours=12)).isoformat()
         with self.store.connect() as db:
             rows = db.execute(
-                "SELECT id, decision_json FROM outbox WHERE channel='telegram' AND status='accepted' "
-                "AND created_at_utc>=?", (cutoff,)).fetchall()
-        # AI decisions have no shared event id, and same-event headlines differ wildly
-        # across providers. Within a short window one company gets one notification;
-        # genuine updates arrive as MATERIAL_UPDATE and are exempt below.
-        cutoff = (self.clock() - timedelta(hours=3)).isoformat()
-        with self.store.connect() as db:
-            rows = db.execute(
-                "SELECT id, decision_json FROM outbox WHERE channel='telegram' AND status='accepted' "
-                "AND created_at_utc>=?", (cutoff,)).fetchall()
+                "SELECT id, decision_json FROM outbox WHERE channel='telegram' "
+                "AND status IN ('accepted', 'pending', 'sending') AND created_at_utc>=?",
+                (cutoff,)).fetchall()
+        if not rows:
+            return None
+        from app.services.moomoo_body import similarity as _headline_similarity
         for row in rows:
             try:
                 prior = json.loads(row['decision_json'] or '{}')
             except (TypeError, ValueError):
                 continue
-            if symbols & set(prior.get('primary_symbols') or ()):
+            prior_ids = prior.get('evidence_ids') or []
+            prior_articles = list_news_items_by_ids(self.news_db_path, prior_ids) if prior_ids else []
+            if not prior_articles:
+                # No source bound to the queued row: fall back to the company window.
+                if symbols & set(prior.get('primary_symbols') or ()):
+                    return str(row['id'])[:12]
+                continue
+            # Same story even when different companies are named.
+            if _headline_similarity(item.title, prior_articles[0].title) >= 0.40:
                 return str(row['id'])[:12]
         return None
 
