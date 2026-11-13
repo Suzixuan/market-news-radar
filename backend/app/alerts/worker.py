@@ -410,6 +410,11 @@ class AlertWorker:
 
     async def evaluate_item(self, item: NewsItem) -> PolicyOutcome:
         ai_started = self.clock()
+        try:
+            from app.services.moomoo_body import enrich_title_only
+            item = await enrich_title_only(item, self.news_db_path)
+        except Exception:
+            logging.getLogger(__name__).warning('title-only body recovery failed; original item kept')
         previous = self.store.previous_facts(item.related_symbols)
         if self.policy is not None:
             assessment = self._assess_rules(item)
