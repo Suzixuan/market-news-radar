@@ -400,6 +400,38 @@ def normalize_tickers(values: Iterable[str] | str) -> tuple[str, ...]:
     return tuple(sorted(normalized))
 
 
+# Judgement memory (audit trail, not an auto-tuner).
+_JUDGEMENT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS judgement_log (
+    article_id TEXT PRIMARY KEY,
+    event_key TEXT,
+    action TEXT,
+    analysis_mode TEXT,
+    new_fact_zh TEXT,
+    review_verdict TEXT,
+    review_issues TEXT,
+    human_label TEXT,
+    human_note TEXT,
+    created_at_utc TEXT,
+    updated_at_utc TEXT
+);
+CREATE TABLE IF NOT EXISTS fact_verification (
+    article_id TEXT PRIMARY KEY,
+    subject TEXT,
+    role TEXT,
+    stage TEXT,
+    amount TEXT,
+    unit TEXT,
+    basis TEXT,
+    evidence_quote TEXT,
+    published_at_utc TEXT,
+    first_seen_at_utc TEXT,
+    story_id TEXT,
+    updated_at_utc TEXT
+);
+"""
+
+
 class AlertStore:
     def __init__(self, path: Path, *, clock=None, allow_unknown_retry: bool = True) -> None:
         self.path = Path(path)
@@ -417,6 +449,7 @@ class AlertStore:
     def initialize(self) -> None:
         with self.connect() as conn:
             conn.executescript(_SCHEMA)
+            conn.executescript(_JUDGEMENT_SCHEMA)
             migrations = {
                 "article_state": {
                     "provider_received_at_utc": "TEXT",
@@ -1840,6 +1873,51 @@ class AlertStore:
                     )
                     changed += 1
         return changed
+
+    # ---- judgement memory -------------------------------------------------
+    def record_judgement(self, *, article_id: str, action: str, analysis_mode: str,
+                         new_fact: str, event_key: str | None = None,
+                         review_verdict: str | None = None,
+                         review_issues: list[dict] | None = None) -> None:
+        now = _iso(self.clock())
+        with self.connect() as conn:
+            conn.execute(
+                """INSERT INTO judgement_log(article_id,event_key,action,analysis_mode,new_fact_zh,
+                       review_verdict,review_issues,created_at_utc,updated_at_utc)
+                   VALUES(?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(article_id) DO UPDATE SET
+                       action=excluded.action, analysis_mode=excluded.analysis_mode,
+                       new_fact_zh=excluded.new_fact_zh, review_verdict=excluded.review_verdict,
+                       review_issues=excluded.review_issues, updated_at_utc=excluded.updated_at_utc""",
+                (article_id, event_key, action, analysis_mode, (new_fact or '')[:500],
+                 review_verdict, json.dumps(review_issues or [], ensure_ascii=False), now, now))
+
+    def record_verification(self, *, article_id: str, subject: str = '', role: str = '',
+                            stage: str = '', amount: str = '', unit: str = '',
+                            basis: str = 'unknown', evidence_quote: str = '',
+                            published_at_utc: str | None = None,
+                            first_seen_at_utc: str | None = None,
+                            story_id: str | None = None) -> None:
+        now = _iso(self.clock())
+        with self.connect() as conn:
+            conn.execute(
+                """INSERT INTO fact_verification(article_id,subject,role,stage,amount,unit,basis,
+                       evidence_quote,published_at_utc,first_seen_at_utc,story_id,updated_at_utc)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(article_id) DO UPDATE SET
+                       subject=excluded.subject, role=excluded.role, stage=excluded.stage,
+                       amount=excluded.amount, unit=excluded.unit, basis=excluded.basis,
+                       evidence_quote=excluded.evidence_quote, updated_at_utc=excluded.updated_at_utc""",
+                (article_id, subject, role, stage, amount, unit, basis,
+                 (evidence_quote or '')[:500], published_at_utc, first_seen_at_utc, story_id, now))
+
+    def label_judgement(self, article_id: str, label: str, note: str = '') -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "UPDATE judgement_log SET human_label=?, human_note=?, updated_at_utc=? WHERE article_id=?",
+                (label, note[:300], _iso(self.clock()), article_id))
+            return cur.rowcount > 0
+
 
     def snapshot(self) -> dict[str, Any]:
         with self.connect() as conn:

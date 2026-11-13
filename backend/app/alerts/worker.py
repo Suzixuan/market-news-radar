@@ -656,6 +656,24 @@ class AlertWorker:
             event_id = self._resolved_event_ids.get(
                 (item.id, item.content_version())
             ) or build_event_id(item, provisional)
+        try:
+            self.store.record_judgement(
+                article_id=item.id, action=decision.action,
+                analysis_mode=decision.analysis_mode, new_fact=decision.new_fact_zh or '',
+                event_key=event_id)
+            self.store.record_verification(
+                article_id=item.id,
+                subject='/'.join(decision.primary_symbols or []),
+                role=str(decision.event_type or ''),
+                stage=str(decision.status_label or ''),
+                amount='', unit='',
+                basis=('confirmed' if decision.status_label == '已确认' else 'second_hand'),
+                evidence_quote=decision.new_fact_zh or '',
+                published_at_utc=item.published_at_utc.isoformat() if item.published_at_utc else None,
+                first_seen_at_utc=(item.persisted_at_utc.isoformat() if item.persisted_at_utc else None),
+                story_id=event_id)
+        except Exception:
+            logging.getLogger(__name__).info('judgement memory write skipped')
         can_send = (
             self.store.market_effective_mode(self.alert_mode) == "live"
             and self.telegram_sender is not None
