@@ -742,12 +742,10 @@ def _render_lead_notice(item: NewsItem, decision: AlertDecision) -> str:
     day = item.published_at_utc.astimezone(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d %H:%M %Z")
     lag = ((item.persisted_at_utc or item.fetched_at_utc) - item.published_at_utc).total_seconds()
     label = "重大事件线索（初步）"
-    timing = ""
+    age = f"{round(lag / 3600, 1)} 小时前" if lag >= 3600 else f"{max(1, int(lag / 60))} 分钟前"
+    timing = f"\n来源发布时间：{age}" + ("（补采，不是刚刚发生）" if lag > 900 else "")
     time_label, zone_label = '原报道', '（美西）'
-    if lag > 900:
-        label = "重大事件线索（初步·延迟发现）"
-        timing = "\n延迟发现／补采：此为较早发布的消息。"
-    elif lag < 0:
+    if lag < 0:
         timing = "\n来源时间晚于系统时钟，需核对时间。"
     catchup = item.provider_metadata.get('mnr_collection_mode') in {'startup_catchup','historical_backfill'}
     if catchup:
@@ -784,10 +782,10 @@ def _render_ai_notice(item: NewsItem, decision: AlertDecision) -> str:
     day = item.published_at_utc.astimezone(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d %H:%M %Z")
     lag = ((item.persisted_at_utc or item.fetched_at_utc) - item.published_at_utc).total_seconds()
     label = "已确认" if decision.status_label == "已确认" else "重大线索"
-    timing = ""
+    age = f"{round(lag / 3600, 1)} 小时前" if lag >= 3600 else f"{max(1, int(lag / 60))} 分钟前"
+    timing = f"\n来源发布时间：{age}"
     if lag > 900:
-        label += "（延迟发现）"
-        timing = "\n延迟发现／补采：此为较早发布的消息。"
+        timing += "（补采，不是刚刚发生）"
     sections = [f"【发生了什么】\n{decision.new_fact_zh}"]
     if decision.why_it_matters_zh:
         sections.append(f"【为什么重要】\n{decision.why_it_matters_zh}")
