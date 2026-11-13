@@ -546,6 +546,9 @@ class AlertWorker:
                         'reason_if_not_pushed': 'duplicate_event_ai:' + duplicate})
             except Exception:
                 logging.getLogger(__name__).info('same-event check unavailable')
+        if (decision.action == 'BREAKING' and decision.analysis_mode == 'ai'
+                and self.decisions.available and decision.reason_if_not_pushed is None):
+            decision = await self._independent_review(item, decision, previous)
         if (self.decisions.available and decision.action in {'BREAKING', 'MATERIAL_UPDATE'}
                 and decision.analysis_mode == 'rule_fallback'):
             # The rule decided to notify; let the model write the trader-facing copy so
@@ -671,6 +674,36 @@ class AlertWorker:
             novelty=outcome.novelty,
             muted_tickers=self.muted_tickers,
         )
+
+    async def _independent_review(self, item: NewsItem, decision: AlertDecision,
+                                  previous: list[str]) -> AlertDecision:
+        """Second model pass may only correct the send decision, never the sender chain."""
+        adapter = getattr(self.decisions, 'adapter', None)
+        key = getattr(adapter, 'key', None)
+        if key is None:
+            return decision
+        try:
+            from app.alerts.independent_review import review_decision
+            review = await review_decision(
+                api_key=key, item=item,
+                decision_text={'action': decision.action, 'symbols': decision.primary_symbols,
+                               'new_fact': decision.new_fact_zh,
+                               'why': decision.why_it_matters_zh,
+                               'detail': decision.fact_detail_zh},
+                previous_facts=previous)
+            summary = '; '.join(f"{issue.field}:{issue.problem[:40]}" for issue in review.issues[:2])
+            if review.verdict == 'downgrade':
+                return decision.model_copy(update={
+                    'action': 'SILENT',
+                    'reason_if_not_pushed': 'independent_review_downgrade:' + (summary or 'material_issue')})
+            if review.verdict == 'needs_evidence':
+                return decision.model_copy(update={
+                    'action': 'REVIEW_PENDING',
+                    'reason_if_not_pushed': 'independent_review_needs_evidence:' + (summary or 'unverifiable')})
+            return decision
+        except Exception:
+            logging.getLogger(__name__).info('independent review unavailable; first pass kept')
+            return decision
 
     async def _ai_recent_duplicate(self, item: NewsItem, decision: AlertDecision) -> str | None:
         """Ask the model whether this fact repeats an event already sent to the user.
