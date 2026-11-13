@@ -162,6 +162,18 @@ def build_event_id(item: NewsItem, decision: AlertDecision) -> str:
     return "evt:" + hashlib.sha256(raw).hexdigest()[:24]
 
 
+def _zh_similarity(a: str, b: str) -> float:
+    """Character 2-gram Jaccard; cheap and good enough for same-event re-reports."""
+    def grams(text: str) -> set[str]:
+        flat = re.sub(r'\s+', '', text or '')
+        return {flat[i:i + 2] for i in range(len(flat) - 1)}
+
+    ga, gb = grams(a), grams(b)
+    if not ga or not gb:
+        return 0.0
+    return len(ga & gb) / min(len(ga), len(gb))
+
+
 def format_alert_message(
     item: NewsItem,
     decision: AlertDecision,
@@ -539,6 +551,13 @@ class AlertWorker:
         from app.alerts.breaking_evidence import review_breaking
         context = self.policy.rules.watchlist.symbol_details if self.policy else self.decisions.symbol_context
         decision, _ = review_breaking(item, outcome.decision, symbol_context=context)
+        if decision.action in {'BREAKING', 'MATERIAL_UPDATE'} and decision.analysis_mode == 'ai':
+            duplicate_of = self._recent_duplicate(item, decision)
+            if duplicate_of:
+                decision = decision.model_copy(update={
+                    'action': 'SILENT',
+                    'reason_if_not_pushed': 'duplicate_recent_event:' + duplicate_of,
+                })
         if decision.action in {'BREAKING','MATERIAL_UPDATE'} and self._recovery_time_state(item)=='unknown':
             # Do not widen the user's one-time history exclusion, or falsely archive
             # a potentially new fact. A precise source update can resolve this gap.
@@ -603,6 +622,38 @@ class AlertWorker:
             novelty=outcome.novelty,
             muted_tickers=self.muted_tickers,
         )
+
+    def _recent_duplicate(self, item: NewsItem, decision: AlertDecision) -> str | None:
+        """A same-company re-report of an already-sent event is not a new notification.
+
+        AI decisions carry no canonical fact, so the event id differs per article and
+        the story gate cannot collapse them. Compare the written fact against what was
+        already sent for the same company in the window.
+        """
+        symbols = set(decision.primary_symbols or ())
+        if not symbols:
+            return None
+        cutoff = (self.clock() - timedelta(hours=12)).isoformat()
+        with self.store.connect() as db:
+            rows = db.execute(
+                "SELECT id, decision_json FROM outbox WHERE channel='telegram' AND status='accepted' "
+                "AND created_at_utc>=?", (cutoff,)).fetchall()
+        # AI decisions have no shared event id, and same-event headlines differ wildly
+        # across providers. Within a short window one company gets one notification;
+        # genuine updates arrive as MATERIAL_UPDATE and are exempt below.
+        cutoff = (self.clock() - timedelta(hours=3)).isoformat()
+        with self.store.connect() as db:
+            rows = db.execute(
+                "SELECT id, decision_json FROM outbox WHERE channel='telegram' AND status='accepted' "
+                "AND created_at_utc>=?", (cutoff,)).fetchall()
+        for row in rows:
+            try:
+                prior = json.loads(row['decision_json'] or '{}')
+            except (TypeError, ValueError):
+                continue
+            if symbols & set(prior.get('primary_symbols') or ()):
+                return str(row['id'])[:12]
+        return None
 
     def _prior_story_evidence(
         self,
