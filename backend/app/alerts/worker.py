@@ -428,6 +428,23 @@ class AlertWorker:
         except Exception:
             logging.getLogger(__name__).warning('title-only body recovery failed; original item kept')
         previous = self.store.previous_facts(item.related_symbols)
+        if self.decisions.available and not (item.raw_text or '').strip():
+            # L1: a title-only row costs ~250 tokens to screen instead of ~950 to analyse.
+            try:
+                from app.alerts.decision import build_decision_payload, review_pending
+                from app.alerts.policy import PolicyOutcome
+                from app.alerts.rules import RuleAssessment
+                watch = self.policy.rules.watchlist.symbol_details if self.policy else self.decisions.symbol_context
+                payload = build_decision_payload(item, previous_facts=previous, symbol_context=watch)
+                screen = await self.decisions.adapter.screen_news(payload)
+                if str(screen.get('action', '')).upper() != 'BREAKING':
+                    decision = review_pending('screen_not_material').model_copy(
+                        update={'action': 'SILENT', 'reason_if_not_pushed': 'screen:not_material'})
+                    return PolicyOutcome(decision=decision, rule=RuleAssessment(candidate_symbols=()),
+                                         ai_evaluated=True, novelty=None,
+                                         evaluation_started_at=self.clock(), evaluation_finished_at=self.clock())
+            except Exception:
+                logging.getLogger(__name__).info('screen pass failed; full evaluation continues')
         if self.policy is not None:
             assessment = self._assess_rules(item)
             novelty = None

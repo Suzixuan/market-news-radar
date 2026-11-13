@@ -108,6 +108,23 @@ def normalize_decision(raw: Mapping[str, Any], payload: Mapping[str, Any]) -> tu
     return decision, audit
 
 
+SCREEN_PROMPT = (
+    "你只做一件事：判断这条新闻是否值得交易员细看，不做分析。"
+    "规则：只依据原文；标题没有具体公司动作（辞任/任命/上调或下调指引/签约/终止/和解/召回/获批/被否）就选 SILENT；"
+    "只有行业标签、股价描述、评级、期权、内部人申报的也选 SILENT。"
+    "symbols 只能从 candidate_relations 里选，且必须是事件主体。"
+    "one_line 用一句中文写清发生了什么，不带评价。"
+    '输出 JSON：{"action":"BREAKING|SILENT","symbols":["..."],"one_line":"..."}'
+)
+
+
+class ScreenResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: str
+    symbols: list[str] = Field(default_factory=list)
+    one_line: str = ''
+
+
 class DeepSeekDecisionAdapter:
     def __init__(self, *, api_key: SecretStr, model: str, base_url: str | None = None,
                  client: httpx.AsyncClient | None = None, theme_enabled: bool = False,
@@ -195,8 +212,49 @@ class DeepSeekDecisionAdapter:
         self.last_audit.update({"theme_claims": accepted, "theme_rejections": rejected})
         return decision.model_dump()
 
-    async def evaluate_news(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
-        self.last_audit = {"article_id": payload["article"]["id"], "theme_enabled": self.theme_enabled}
+    async def screen_news(self, payload: Mapping[str, Any]) -> dict:
+        """Cheap pre-check before a full analysis call (~250 tokens instead of ~950)."""
+        self.last_audit = {"article_id": payload["article"]["id"], "mode": "screen"}
+        request = {
+            "model": MODEL,
+            "messages": [
+                {"role": "system",
+                 "content": SCREEN_PROMPT + "\nJSON schema: "
+                            + json.dumps(ScreenResult.model_json_schema(), ensure_ascii=False)},
+                {"role": "user", "content": json.dumps(dict(payload), ensure_ascii=False)},
+            ],
+            "max_tokens": 300,
+            "temperature": 0.1,
+            "response_format": {"type": "json_object"},
+        }
+        encoded = json.dumps(request, ensure_ascii=False).encode("utf-8")
+        if len(encoded) > MAX_BODY_BYTES:
+            raise ValueError("input_byte_cap_exceeded")
+        if self.before_request:
+            self.before_request(hashlib.sha256(encoded).hexdigest(), payload["article"]["id"],
+                                (len(encoded) + 2048) * INPUT_RATE_BOUND * 1.25 + 300 * OUTPUT_RATE_BOUND)
+        owns_client = self.client is None
+        client = self.client or httpx.AsyncClient(timeout=30)
+        try:
+            response = await client.post(ENDPOINT, headers={"Authorization": "Bearer " + self.key.get_secret_value()},
+                                         json=request)
+            if response.status_code != 200:
+                raise RuntimeError("ai_provider_rejected")
+            data = response.json()
+            usage = data.get("usage") or {}
+            self.last_audit["usage"] = {k: usage[k] for k in
+                                        ('prompt_tokens', 'completion_tokens', 'total_tokens',
+                                         'prompt_cache_hit_tokens', 'prompt_cache_miss_tokens') if k in usage}
+            if self.usage_sink:
+                self.usage_sink(str(self.last_audit.get("article_id")), int(usage.get("prompt_tokens", 0)),
+                                int(usage.get("completion_tokens", 0)))
+            content = data["choices"][0]["message"]["content"]
+            return ScreenResult.model_validate(json.loads(content)).model_dump()
+        finally:
+            if owns_client:
+                await client.aclose()
+
+    async def evaluate_news(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:        self.last_audit = {"article_id": payload["article"]["id"], "theme_enabled": self.theme_enabled}
         body = self.body(payload)
         encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
         if len(encoded) > MAX_BODY_BYTES:
