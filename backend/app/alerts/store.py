@@ -531,10 +531,15 @@ class AlertStore:
         clause = " OR ".join("primary_symbols LIKE ?" for _ in patterns)
         with self.connect() as conn:
             rows = conn.execute(
-                f"SELECT fact_summary FROM event_state WHERE {clause} ORDER BY updated_at_utc DESC LIMIT ?",
+                f"SELECT fact_summary, first_observed_at_utc, updated_at_utc FROM event_state "
+                f"WHERE {clause} ORDER BY updated_at_utc DESC LIMIT ?",
                 (*patterns, max(1, min(int(limit), 10))),
             ).fetchall()
-        return [str(row["fact_summary"]) for row in rows]
+        facts = []
+        for row in rows:
+            stamp = str(row["first_observed_at_utc"] or row["updated_at_utc"] or "")[:10]
+            facts.append(f"[{stamp}] {row['fact_summary']}" if stamp else str(row["fact_summary"]))
+        return facts
 
     def event_id_for_article(self, article_id: str) -> str | None:
         with self.connect() as conn:
