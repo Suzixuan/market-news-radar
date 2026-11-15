@@ -175,6 +175,24 @@ def _zh_similarity(a: str, b: str) -> float:
     return len(ga & gb) / min(len(ga), len(gb))
 
 
+STAGE_WORDS = ('签约', '签署', '完成', '交割', '获批', '批准', '上调', '下调', '撤回',
+               '终止', '取消', '交付', '定价', '上市', '召回', '罢免', '辞职', '任命')
+
+
+def _carries_new_stage(new_fact: str, prior_facts: list[str] | None) -> bool:
+    """True only when the update announces a genuinely new stage of the same event.
+
+    A second report of the same launch with one extra price is not an update; moving
+    from pre-order to on-sale, or from talks to signing, is.
+    """
+    text = new_fact or ''
+    prior_text = ' '.join(prior_facts or [])
+    for word in STAGE_WORDS:
+        if word in text and word not in prior_text:
+            return True
+    return False
+
+
 def format_alert_message(
     item: NewsItem,
     decision: AlertDecision,
@@ -537,13 +555,19 @@ class AlertWorker:
             )
         ai_finished = self.clock()
         decision = outcome.decision
-        if decision.action == 'BREAKING' and self.decisions.available:
+        if decision.action in {'BREAKING', 'MATERIAL_UPDATE'} and self.decisions.available:
             try:
                 duplicate = await self._ai_recent_duplicate(item, decision)
-                if duplicate:
+                if duplicate and decision.action == 'BREAKING':
                     decision = decision.model_copy(update={
                         'action': 'SILENT',
                         'reason_if_not_pushed': 'duplicate_event_ai:' + duplicate})
+                elif duplicate and not _carries_new_stage(decision.new_fact_zh, previous):
+                    # A "material update" that repeats the same event without a new figure
+                    # or stage is not an update at all.
+                    decision = decision.model_copy(update={
+                        'action': 'SILENT',
+                        'reason_if_not_pushed': 'duplicate_update_without_new_fact:' + duplicate})
             except Exception:
                 logging.getLogger(__name__).info('same-event check unavailable')
         if (decision.action == 'BREAKING' and decision.analysis_mode == 'ai'
