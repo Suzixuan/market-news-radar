@@ -58,7 +58,7 @@ finnhub_requests_per_window: 30
 finnhub_window_seconds: 60
 
 # Finnhub Quote：REST 轮询周期与限流
-finnhub_quote_poll_seconds: 30
+finnhub_quote_poll_seconds: 300   # 2026-11-15：休市/周末全量 stale 导致日志与事件循环压力，降频
 finnhub_quote_requests_per_window: 30
 finnhub_quote_window_seconds: 60
 

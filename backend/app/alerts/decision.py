@@ -8,6 +8,7 @@ REVIEW_PENDING and performs no network request or paid call.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
 import time
@@ -162,7 +163,7 @@ def build_decision_payload(
             "订单或实际收入，不能写成签约规模、收入增长或利润增长。"
             "成本加成合同维持约定毛利率说明成本转嫁有效，不是转嫁不完整；成本上涨可能使毛利额增加，"
             "成本回落也不自动带来利润率改善。"
-            "证据完整性：声称缺少某财务指标前，先检查该指标是否已在此前披露或原文中出现。"
+            "证据完整性：声称缺少某财务指标前，先检查该指标是否已在此前披露或原文中出现。【几种可能】只能写在 fact_detail_zh 字段里，必须形如“1. …”换行“2. …”，每条一到两句，结构为触发条件 → 对公司经营或财务的影响 → 股价可能方向（可能反弹/震荡/承压/继续下探）。禁止用“若…则…”的长段落代替编号列表。优先说明哪只自选股更敏感以及原因。不得给出目标价、涨跌幅、支撑压力位或买卖指令；方向只是有条件推演，不是交易信号。不要为凑三条编造情景：证据只够一条就写一条，证据不足时直接说明当前无法建立有效的股价影响判断。必须区分基本面方向与短期股价方向：基本面改善不等于股价短期该追，反之亦然。若事件此前已公开且股价已有反应，不得把复述当成新的催化。"
             "没有实质新事实或证据不足时选择"
             "SILENT或REVIEW_PENDING；不得以报道涉及某类事件的通用模板请求发送。"
             "输出必须严格符合给定 JSON 字段。"
@@ -207,11 +208,13 @@ class DecisionService:
         symbol_context: Mapping[str, Mapping[str, Any]] | None = None,
         model_name: str | None = None,
         unavailable_reason: str | None = None,
+        call_sink: Callable[[dict], None] | None = None,
     ) -> None:
         self.adapter = adapter
         self.enabled = bool(enabled)
         self.timeout_seconds = float(timeout_seconds)
         self.budget_authorizer = budget_authorizer
+        self.call_sink = call_sink
         self.symbol_context = {
             str(symbol).upper(): dict(details)
             for symbol, details in (symbol_context or {}).items()
@@ -228,6 +231,39 @@ class DecisionService:
     def available(self) -> bool:
         return self.enabled and self.adapter is not None
 
+    def _emit_refusal(self, article_id: str, purpose: str, reason: str) -> None:
+        """Record calls that never reached the provider (budget/circuit)."""
+        if self.call_sink is None:
+            return
+        try:
+            self.call_sink({'purpose': purpose, 'status': 'refused', 'article_id': article_id,
+                            'model': self.model_name, 'error_code': reason})
+        except Exception:
+            pass
+
+    async def screen(self, payload: Mapping[str, Any], *, purpose: str = "screen") -> Mapping[str, Any] | None:
+        """Triage pass under the same daily budget as the full evaluation.
+
+        Before 2026-11-24 the worker called the adapter directly, so screen calls
+        bypassed both the hard cap and the accounting. Return None when disabled,
+        over budget or failing: the worker then falls back to the full evaluation.
+        """
+        if not self.enabled or self.adapter is None:
+            return None
+        article_id = str((payload.get("article") or {}).get("id") or "")
+        estimated = max(1, len(json.dumps(payload, ensure_ascii=False)) // 4)
+        if self.budget_authorizer is not None and not self.budget_authorizer(estimated):
+            self._emit_refusal(article_id, purpose, "budget_exhausted")
+            return None
+        fn = getattr(self.adapter, "screen_news", None)
+        if fn is None:
+            return None
+        try:
+            async with self._semaphore:
+                return await asyncio.wait_for(fn(payload), timeout=self.timeout_seconds)
+        except Exception:
+            return None
+
     async def evaluate(
         self,
         item: NewsItem,
@@ -243,6 +279,7 @@ class DecisionService:
         item: NewsItem,
         *,
         previous_facts: list[str] | None = None,
+        purpose: str = "evaluate",
     ) -> EvaluationResult:
         if not self.enabled or self.adapter is None:
             return EvaluationResult(review_pending(self.unavailable_reason), False)
@@ -253,6 +290,7 @@ class DecisionService:
         )
         estimated_tokens = max(1, len(json.dumps(payload, ensure_ascii=False)) // 4)
         if self.budget_authorizer is not None and not self.budget_authorizer(estimated_tokens):
+            self._emit_refusal(item.id, purpose, "budget_exhausted")
             return EvaluationResult(review_pending("ai_budget_exhausted"), False)
         try:
             started = time.perf_counter()
@@ -262,9 +300,12 @@ class DecisionService:
                     # Transitional compatibility for the TG0-TG3 offline test
                     # adapters; production TG4 adapters implement evaluate_news.
                     evaluator = getattr(self.adapter, "decide")
-                raw = await asyncio.wait_for(
-                    evaluator(payload), timeout=self.timeout_seconds
-                )
+                try:
+                    supports_purpose = "purpose" in inspect.signature(evaluator).parameters
+                except (TypeError, ValueError):
+                    supports_purpose = False
+                call = evaluator(payload, purpose=purpose) if supports_purpose else evaluator(payload)
+                raw = await asyncio.wait_for(call, timeout=self.timeout_seconds)
             decision = AlertDecision.model_validate(raw)
         except asyncio.TimeoutError:
             return EvaluationResult(review_pending("ai_timeout"), True)
@@ -275,7 +316,9 @@ class DecisionService:
         except (ValidationError, TypeError, ValueError, KeyError):
             return EvaluationResult(review_pending("ai_invalid_output"), True)
         except Exception:
-            return EvaluationResult(review_pending("ai_call_failed"), True)
+            code = getattr(self.adapter, "last_failure_code", None)
+            reason = "ai_call_failed" + (":" + str(code) if code else "")
+            return EvaluationResult(review_pending(reason), True)
         latency_ms = max(0, int((time.perf_counter() - started) * 1000))
         decision = decision.model_copy(
             update={

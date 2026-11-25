@@ -193,6 +193,27 @@ def _carries_new_stage(new_fact: str, prior_facts: list[str] | None) -> bool:
     return False
 
 
+ACTION_GROUPS = (
+    ('辞职', '辞任', '辞去', '离任', '卸任', '退出', 'resign', 'step down', 'steps down'),
+    ('复职', '回归', '重任', '重返', 'reinstat'),
+    ('回购', 'buyback', 'repurchase'),
+    ('分红', '派息', 'dividend'),
+    ('收购', '并购', 'acquisition', 'merger', 'buyout'),
+    ('起诉', '诉讼', 'lawsuit', 'class action', 'sued'),
+    ('上调', '下调', 'guidance', 'outlook'),
+)
+
+
+def _shared_action(text_a: str, text_b: str) -> bool:
+    """True when both texts describe the same kind of action."""
+    low_a, low_b = (text_a or '').lower(), (text_b or '').lower()
+    for group in ACTION_GROUPS:
+        if any(word in low_a for word in group) and any(word in low_b for word in group):
+            return True
+    return False
+
+
+
 def format_alert_message(
     item: NewsItem,
     decision: AlertDecision,
@@ -446,6 +467,22 @@ class AlertWorker:
             item = await enrich_title_only(item, self.news_db_path)
         except Exception:
             logging.getLogger(__name__).warning('title-only body recovery failed; original item kept')
+        # Tiering: no candidate symbol -> cheap screen first (industry / macro rows).
+        try:
+            candidates = set(item.related_symbols or ())
+            if self.decisions.available and not candidates:
+                from app.alerts.decision import build_decision_payload, review_pending
+                watch = self.policy.rules.watchlist.symbol_details if self.policy else self.decisions.symbol_context
+                screen_payload = build_decision_payload(item, previous_facts=[], symbol_context=watch)
+                screen = await self.decisions.screen(screen_payload)
+                if screen is not None and str(screen.get('action', '')).upper() != 'BREAKING':
+                    screened = review_pending('screen_not_material').model_copy(
+                        update={'action': 'SILENT', 'reason_if_not_pushed': 'screen:no_candidate_symbol'})
+                    return PolicyOutcome(decision=screened, rule=RuleAssessment(candidate_symbols=()),
+                                         ai_evaluated=True, novelty=None,
+                                         evaluation_started_at=self.clock(), evaluation_finished_at=self.clock())
+        except Exception:
+            logging.getLogger(__name__).info('screen pass skipped; full evaluation continues')
         previous = self.store.previous_facts(item.related_symbols)
         try:
             prior_story = self._same_event_history(item, hours=48, limit=5)
@@ -453,21 +490,9 @@ class AlertWorker:
                 previous = [*previous, *prior_story]
         except Exception:
             logging.getLogger(__name__).info('same-event history unavailable; continuing')
-        if self.decisions.available and not (item.raw_text or '').strip():
-            # L1: a title-only row costs ~250 tokens to screen instead of ~950 to analyse.
-            try:
-                from app.alerts.decision import build_decision_payload, review_pending
-                watch = self.policy.rules.watchlist.symbol_details if self.policy else self.decisions.symbol_context
-                payload = build_decision_payload(item, previous_facts=previous, symbol_context=watch)
-                screen = await self.decisions.adapter.screen_news(payload)
-                if str(screen.get('action', '')).upper() != 'BREAKING':
-                    decision = review_pending('screen_not_material').model_copy(
-                        update={'action': 'SILENT', 'reason_if_not_pushed': 'screen:not_material'})
-                    return PolicyOutcome(decision=decision, rule=RuleAssessment(candidate_symbols=()),
-                                         ai_evaluated=True, novelty=None,
-                                         evaluation_started_at=self.clock(), evaluation_finished_at=self.clock())
-            except Exception:
-                logging.getLogger(__name__).info('screen pass failed; full evaluation continues')
+        # NOTE 2026-11-16: the title-only screen layer was removed. It silently dropped
+        # 32 candidates in 4h before the model ever saw them - exactly the rule-based
+        # filtering the product must not do. Every candidate now reaches the model.
         if self.policy is not None:
             assessment = self._assess_rules(item)
             novelty = None
@@ -578,7 +603,8 @@ class AlertWorker:
             # The rule decided to notify; let the model write the trader-facing copy so
             # a bond issue or a split reads like an event, not like a template.
             try:
-                upgrade = await self.decisions.evaluate_with_status(item, previous_facts=previous)
+                upgrade = await self.decisions.evaluate_with_status(
+                    item, previous_facts=previous, purpose='upgrade')
                 better = upgrade.decision
                 if better.analysis_mode == 'ai' and better.why_it_matters_zh:
                     decision = decision.model_copy(update={
@@ -657,6 +683,8 @@ class AlertWorker:
         event_id: str | None = None
         message: str | None = None
         if decision.action in {"BREAKING", "MATERIAL_UPDATE"}:
+            decision = self._apply_copy_gate(item, decision)
+        if decision.action in {"BREAKING", "MATERIAL_UPDATE"}:
             event_id = (
                 self.store.event_id_for_article(item.id)
                 if decision.action == "MATERIAL_UPDATE"
@@ -732,7 +760,8 @@ class AlertWorker:
                                'new_fact': decision.new_fact_zh,
                                'why': decision.why_it_matters_zh,
                                'detail': decision.fact_detail_zh},
-                previous_facts=previous)
+                previous_facts=previous,
+                on_call=self._record_ai_call)
             summary = '; '.join(f"{issue.field}:{issue.problem[:40]}" for issue in review.issues[:2])
             if review.verdict == 'downgrade':
                 return decision.model_copy(update={
@@ -746,6 +775,67 @@ class AlertWorker:
         except Exception:
             logging.getLogger(__name__).info('independent review unavailable; first pass kept')
             return decision
+
+    def _record_ai_call(self, record: dict) -> None:
+        """One ai_call_log row per model call; accounting must not break the worker."""
+        try:
+            self.store.record_ai_call(**record)
+        except Exception:
+            logging.getLogger(__name__).info('ai call accounting skipped')
+
+    def _apply_copy_gate(self, item: NewsItem, decision: AlertDecision) -> AlertDecision:
+        """Repair notice copy before queueing; style must not drop a real event.
+
+        Order: pass -> strip filler and re-render -> short sourced fact (rule template)
+        -> REVIEW_PENDING only when even a short fact notice cannot be built.
+        """
+        if decision.action not in {"BREAKING", "MATERIAL_UPDATE"}:
+            return decision
+        if decision.analysis_mode != "ai":
+            return decision
+        from app.alerts.notice_guard import notice_quality_error, strip_filler
+
+        def render(candidate: AlertDecision) -> str | None:
+            try:
+                return format_alert_message(item, candidate, observed_at=item.fetched_at_utc,
+                                            display_timezone=self.display_timezone)
+            except Exception:
+                return None
+
+        message = render(decision)
+        if message is not None and notice_quality_error(
+                message, analysis_mode=decision.analysis_mode) is None:
+            return decision
+        repaired = decision.model_copy(update={
+            "new_fact_zh": strip_filler(decision.new_fact_zh),
+            "why_it_matters_zh": strip_filler(decision.why_it_matters_zh),
+            "fact_detail_zh": strip_filler(decision.fact_detail_zh),
+            "uncertainty_zh": strip_filler(decision.uncertainty_zh),
+        })
+        repaired_message = render(repaired)
+        if repaired_message is not None and notice_quality_error(
+                repaired_message, analysis_mode="ai") is None:
+            return repaired
+        from app.alerts.breaking_evidence import extract_event
+        fact = extract_event(item)
+        if fact is not None and fact.eligible and (repaired.new_fact_zh or fact.headline):
+            fallback = repaired.model_copy(update={
+                "analysis_mode": "rule_fallback",
+                "why_it_matters_zh": "",
+                "fact_detail_zh": "",
+            })
+            fallback_message = render(fallback)
+            if fallback_message is not None and notice_quality_error(
+                    fallback_message, analysis_mode="rule_fallback") is None:
+                logging.getLogger(__name__).info('copy gate: short fact fallback used')
+                return fallback
+        reason = notice_quality_error(repaired_message or message or "",
+                                      analysis_mode="ai") or "unknown"
+        logging.getLogger(__name__).info('copy gate: not repairable %s', reason)
+        return repaired.model_copy(update={
+            "action": "REVIEW_PENDING",
+            "reason_if_not_pushed": "quality_not_repairable:" + reason,
+        })
 
     async def _ai_recent_duplicate(self, item: NewsItem, decision: AlertDecision) -> str | None:
         """Ask the model whether this fact repeats an event already sent to the user.
@@ -779,8 +869,14 @@ class AlertWorker:
                 priors.append((str(row['id']), fact))
         if not priors:
             return None
-        same = await adapter.same_event(decision.new_fact_zh or item.title, [fact for _, fact in priors])
-        return priors[0][0][:12] if same else None
+        new_text = decision.new_fact_zh or item.title
+        # NOTE 2026-11-18: the extra same_event model call was removed to cut AI spend.
+        # The reviewer already answers "is this a repeat?" in its own call; this function
+        # now only provides the deterministic action-word backstop.
+        for row_id, fact in priors:
+            if _shared_action(new_text, fact):
+                return row_id[:12]
+        return None
 
     def _recent_duplicate(self, item: NewsItem, decision: AlertDecision) -> str | None:
         """One BREAKING per company per 12h.
@@ -1210,6 +1306,7 @@ class AlertWorker:
             ai_result = await self.decisions.evaluate_with_status(
                 ai_item,
                 previous_facts=self.store.previous_facts(item.related_symbols),
+                purpose='recheck',
             )
             decision = ai_result.decision
             current = list_news_items_by_ids(self.news_db_path, [item.id])
@@ -1251,3 +1348,4 @@ class AlertWorker:
             )
             queued += int(outbox_id is not None)
         return {"status": "ok", "checked": checked, "queued_edits": queued}
+

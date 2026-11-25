@@ -174,6 +174,12 @@ class NotificationPolicy:
                         "material_change_from_previous": novelty.reason,
                     }
                 )
+            if ai_decision.analysis_mode != "ai":
+                # AI did not produce a usable decision (disabled, budget, failure,
+                # invalid output). Do not release every rule match: only a concrete
+                # source-bound fact may notify; noise/old news stays silent; anything
+                # else waits for evidence instead of being pushed or dropped.
+                fallback = self._degraded_critical_decision(item, fallback, novelty)
             return PolicyOutcome(
                 fallback,
                 assessment,
@@ -187,3 +193,32 @@ class NotificationPolicy:
             ai_evaluated=ai_result.attempted,
             novelty=novelty,
         )
+
+    @staticmethod
+    def _degraded_critical_decision(item, fallback, novelty):
+        """Bound what a rule may push while AI is unavailable.
+
+        notify  : a concrete source-bound fact exists and the story is not stale/dup
+        silent  : known noise (insider filing, analyst note, price recap) or old news
+        review  : rule matched but no source-bound fact yet -> wait for evidence
+        """
+        from app.alerts.breaking_evidence import extract_event
+        from app.alerts.decision import review_pending
+        from app.alerts.lead_prose import noise_kind
+
+        fact = extract_event(item)
+        eligible = bool(fact is not None and getattr(fact, "eligible", False))
+        noise = noise_kind(item.title or "")
+        if noise and not eligible:
+            return fallback.model_copy(update={
+                "action": "SILENT",
+                "reason_if_not_pushed": "degraded_noise:" + noise,
+            })
+        if novelty is not None and not novelty.allows_notification:
+            return fallback.model_copy(update={
+                "action": "SILENT",
+                "reason_if_not_pushed": "degraded_novelty:" + str(novelty.status),
+            })
+        if eligible:
+            return fallback
+        return review_pending("ai_unavailable_needs_evidence")

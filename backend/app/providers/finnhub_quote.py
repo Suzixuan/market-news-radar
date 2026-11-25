@@ -155,6 +155,7 @@ class FinnhubQuoteProvider(QuoteProvider):
             first_error: ProviderError | None = None
             attempted = 0
             delivered = 0
+            stale_symbols: list[str] = []
             for symbol in list(self._symbols):
                 if self._closed:
                     return
@@ -200,10 +201,14 @@ class FinnhubQuoteProvider(QuoteProvider):
                     continue
                 if self._is_stale(quote):
                     self.stale_quotes += 1
-                    logger.warning("finnhub quote %s 来源时间偏旧（stale）", symbol)
+                    stale_symbols.append(symbol)
                 self.quotes_yielded += 1
                 delivered += 1
                 yield quote
+            if stale_symbols:
+                # One line per round instead of one per symbol (weekend data is all stale).
+                logger.info("finnhub quote 本轮 stale %d 只：%s", len(stale_symbols),
+                            ",".join(stale_symbols[:10]))
             if attempted > 0 and delivered == 0 and first_error is not None:
                 # 整轮全部失败：如实抛错，由 QuotePipeline 转 unavailable/reconnecting
                 raise first_error

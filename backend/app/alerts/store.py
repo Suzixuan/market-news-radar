@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -431,6 +432,28 @@ CREATE TABLE IF NOT EXISTS fact_verification (
 );
 """
 
+# AI call accounting (2026-11-24, task book phase A). One row per model call so
+# "what did this call buy" can be answered per purpose instead of inferring it
+# from analysis_mode. Additive table; nothing reads it in the send path.
+_AI_CALL_SCHEMA = """
+CREATE TABLE IF NOT EXISTS ai_call_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_utc TEXT NOT NULL,
+    article_id TEXT,
+    purpose TEXT NOT NULL,
+    model TEXT,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    latency_ms INTEGER,
+    status TEXT NOT NULL,
+    error_code TEXT,
+    http_status INTEGER,
+    request_key TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_ai_call_at ON ai_call_log(at_utc);
+CREATE INDEX IF NOT EXISTS idx_ai_call_purpose ON ai_call_log(purpose, at_utc);
+"""
+
 
 class AlertStore:
     def __init__(self, path: Path, *, clock=None, allow_unknown_retry: bool = True) -> None:
@@ -450,6 +473,7 @@ class AlertStore:
         with self.connect() as conn:
             conn.executescript(_SCHEMA)
             conn.executescript(_JUDGEMENT_SCHEMA)
+            conn.executescript(_AI_CALL_SCHEMA)
             migrations = {
                 "article_state": {
                     "provider_received_at_utc": "TEXT",
@@ -1917,6 +1941,25 @@ class AlertStore:
                 "UPDATE judgement_log SET human_label=?, human_note=?, updated_at_utc=? WHERE article_id=?",
                 (label, note[:300], _iso(self.clock()), article_id))
             return cur.rowcount > 0
+
+    def record_ai_call(self, *, purpose: str, status: str, article_id: str | None = None,
+                       model: str | None = None, input_tokens: int = 0,
+                       output_tokens: int = 0, latency_ms: int | None = None,
+                       error_code: str | None = None, http_status: int | None = None,
+                       request_key: str | None = None, at_utc: str | None = None) -> None:
+        """Append one AI call record. Never raises into the worker."""
+        try:
+            with self.connect() as conn:
+                conn.execute(
+                    "INSERT INTO ai_call_log(at_utc,article_id,purpose,model,input_tokens,"
+                    "output_tokens,latency_ms,status,error_code,http_status,request_key) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (at_utc or _iso(self.clock()), article_id, str(purpose), model,
+                     int(input_tokens or 0), int(output_tokens or 0), latency_ms,
+                     str(status), error_code, http_status, request_key))
+                conn.commit()
+        except Exception:
+            logging.getLogger(__name__).info('ai_call_log write skipped')
 
 
     def snapshot(self) -> dict[str, Any]:

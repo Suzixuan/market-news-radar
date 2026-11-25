@@ -110,6 +110,9 @@ def _worker(settings: Settings, store: AlertStore) -> AlertWorker:
     watchlist = load_watchlist(settings.config_dir)
     relations = load_relations(settings.config_dir)
     adapter = resolve_ai_adapter(settings)
+    # Phase A accounting: one ai_call_log row per model call, purpose-tagged.
+    if getattr(adapter, "adapter", None) is not None and hasattr(adapter.adapter, "call_sink"):
+        adapter.adapter.call_sink = lambda record: store.record_ai_call(**record)
     decisions = DecisionService(
         adapter=adapter.adapter,
         enabled=settings.ai_evaluation_enabled or settings.ai_enabled,
@@ -123,6 +126,7 @@ def _worker(settings: Settings, store: AlertStore) -> AlertWorker:
         symbol_context=watchlist.symbol_details,
         model_name=settings.ai_model,
         unavailable_reason=adapter.status,
+        call_sink=lambda record: store.record_ai_call(**record),
     )
     rules = UrgentRuleEngine(watchlist, relations)
     policy = NotificationPolicy(

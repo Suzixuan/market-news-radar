@@ -15,6 +15,7 @@ import logging
 import asyncio
 import json
 import re
+from datetime import datetime, timezone
 import time
 import urllib.parse
 from collections.abc import Awaitable, Callable
@@ -32,6 +33,8 @@ _PUBLIC_PATH = "/live"
 _LIVE_TIME_RE = re.compile(
     r"(20\d{2}[-/]\d{1,2}[-/]\d{1,2}[ T]\d{1,2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:?\d{2}|Z)?)"
 )
+_API_URL = ("https://api-one.wallstcn.com/apiv1/content/lives"
+             "?channel=global-channel&client=pc&limit=50")
 _ANCHOR_RE = re.compile(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', re.S | re.I)
 _TAG_STRIP_RE = re.compile(r"<[^>]+>")
 
@@ -194,10 +197,14 @@ class WallstreetCNProvider(FlashNewsProvider):
             return
         import httpx
 
+        from app.providers.http_common import trust_env_for_proxy
         self._client = httpx.AsyncClient(
             timeout=self.timeout_seconds,
             follow_redirects=False,
-            headers={"User-Agent": "MarketNewsRadar/0.28 (public news reader)"},
+            trust_env=trust_env_for_proxy(),
+            headers={"User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
+                     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"},
         )
 
     async def close(self) -> None:
@@ -233,6 +240,16 @@ class WallstreetCNProvider(FlashNewsProvider):
             return result
 
     async def _latest(self, *, since_minutes: int, now=None) -> list[NewsItem]:
+        # The /live page became an SPA shell (renders via JS); the public JSON feed still
+        # carries the same items, so try it first and keep page parsing as fallback.
+        try:
+            rows, fetched = await self._fetch_api()
+            if rows:
+                parsed = self._items(rows, since_minutes, now, fetched)
+                if parsed:
+                    return parsed
+        except Exception as exc:
+            logger.info("wallstreetcn JSON feed unavailable: %s", exc)
         _validate_page_url(self.public_url)
         try:
             page = await asyncio.wait_for(self._fetch(), timeout=self.timeout_seconds)
@@ -300,6 +317,39 @@ class WallstreetCNProvider(FlashNewsProvider):
         return items
 
     # ---------- 内部 ----------
+
+    async def _fetch_api(self):
+        await self.connect()
+        client = self._client
+        if client is None:
+            raise NewsProviderError("wallstreetcn client not connected")
+        response = await client.get(_API_URL, timeout=self.timeout_seconds)
+        if response.status_code != 200:
+            raise NewsProviderError(f"wallstreetcn API HTTP {response.status_code}")
+        data = response.json()
+        items = ((data.get("data") or {}).get("items")) or []
+        rows = []
+        for entry in items:
+            stamp = entry.get("display_time")
+            if not isinstance(stamp, (int, float)):
+                continue
+            published = datetime.fromtimestamp(float(stamp), tz=timezone.utc)
+            text = (entry.get("content_text") or "").strip()
+            if not text:
+                continue
+            title = text
+            if "】" in text:
+                title = text.split("】")[0].lstrip("【").strip() or text
+            rows.append({
+                "published_at": published,
+                "title": title[:160],
+                "url": entry.get("uri") or "",
+                "text": text,
+                "time_raw": published.isoformat(),
+                "provider_id": str(entry.get("id") or ""),
+                "time_basis": "public_api_display_time",
+            })
+        return rows, self._now()
 
     async def _fetch(self) -> _Page:
         if self._fetcher is not None:

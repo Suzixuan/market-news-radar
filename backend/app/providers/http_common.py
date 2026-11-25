@@ -119,6 +119,53 @@ async def request_json(
         ) from exc
 
 
+COMMON_PROXY_PORTS = (10808, 7892, 7890, 7891, 10809, 1080, 2080)
+
+
+def system_proxy_port() -> int | None:
+    """Port from the Windows system proxy setting, or None when unset/unreadable."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r'Software\Microsoft\Windows\CurrentVersion\Internet Settings') as key:
+            enabled, _ = winreg.QueryValueEx(key, 'ProxyEnable')
+            server, _ = winreg.QueryValueEx(key, 'ProxyServer')
+        if not enabled or not server:
+            return None
+        endpoint = str(server).split(';')[0].strip()
+        if '=' in endpoint:            # per-protocol form: http=host:port;https=host:port
+            endpoint = endpoint.split('=', 1)[1]
+        return int(endpoint.rsplit(':', 1)[-1])
+    except Exception:
+        return None
+
+
+def proxy_reachable(port: int | None = None) -> bool:
+    """Is the local proxy actually listening?
+
+    The machine sits behind a local proxy (127.0.0.1:10808) that dies with sleep or a
+    WiFi drop. httpx reads the Windows system proxy by default and then every request
+    fails with "All connection attempts failed" even though direct internet works.
+    Only trust the environment while the proxy is alive.
+    """
+    import socket
+    candidates = [port] if port else [system_proxy_port()]
+    candidates = [c for c in candidates if c]
+    if not candidates:
+        candidates = list(COMMON_PROXY_PORTS)
+    for candidate in candidates:
+        try:
+            with socket.create_connection(("127.0.0.1", candidate), timeout=2):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def trust_env_for_proxy() -> bool:
+    return proxy_reachable()
+
+
 def make_async_client(*, timeout_seconds: float, client: Any = None) -> tuple[Any, bool]:
     """创建/复用一个 httpx.AsyncClient。
 
@@ -134,6 +181,7 @@ def make_async_client(*, timeout_seconds: float, client: Any = None) -> tuple[An
             timeout=timeout_seconds,
             follow_redirects=False,
             headers={"User-Agent": USER_AGENT},
+            trust_env=trust_env_for_proxy(),
         ),
         True,
     )
