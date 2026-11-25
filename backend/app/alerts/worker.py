@@ -193,6 +193,9 @@ def _carries_new_stage(new_fact: str, prior_facts: list[str] | None) -> bool:
     return False
 
 
+
+STALE_PUSH_HOURS = 24
+
 ACTION_GROUPS = (
     ('辞职', '辞任', '辞去', '离任', '卸任', '退出', 'resign', 'step down', 'steps down'),
     ('复职', '回归', '重任', '重返', 'reinstat'),
@@ -580,6 +583,17 @@ class AlertWorker:
             )
         ai_finished = self.clock()
         decision = outcome.decision
+        # Freshness gate: a backfilled article can carry a new persisted_at but old
+        # published_at (msg659: published 11-18, collected 11-25, shipped at 165h).
+        # Anything older than the window is recorded but not pushed as breaking news.
+        if decision.action == 'BREAKING' and item.published_at_utc is not None:
+            age_hours = (self.clock() - item.published_at_utc).total_seconds() / 3600
+            if age_hours > STALE_PUSH_HOURS:
+                decision = decision.model_copy(update={
+                    'action': 'SILENT',
+                    'reason_if_not_pushed': f'stale_backfill:{int(age_hours)}h'})
+                logging.getLogger(__name__).info('stale backfill suppressed: %.1fh %s',
+                                                 age_hours, item.title[:60])
         if decision.action in {'BREAKING', 'MATERIAL_UPDATE'} and self.decisions.available:
             try:
                 duplicate = await self._ai_recent_duplicate(item, decision)
