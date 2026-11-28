@@ -737,19 +737,25 @@ class AlertWorker:
         # Final evidence gate: the source text must support the specific fact we are about
         # to publish. This is the check that was missing when a 0-character moomoo body
         # produced a BREAKING notice whose own fact text admitted "正文为空" (2026-11-27).
+        #
+        # If the gate itself breaks, the row must PARK. Failing open here would restore
+        # exactly the silent bypass this gate exists to close (PM finding 2026-11-29).
         if decision.action in {'BREAKING', 'MATERIAL_UPDATE'}:
             try:
                 from app.alerts.evidence_gate import source_supports_decision
                 allowed, gate_reason = source_supports_decision(item, decision)
-                if not allowed:
-                    decision = decision.model_copy(update={
-                        'action': 'REVIEW_PENDING',
-                        'reason_if_not_pushed': 'evidence_gate:' + gate_reason,
-                    })
-                    logging.getLogger(__name__).info(
-                        'evidence gate parked %s: %s', item.id[:44], gate_reason)
-            except Exception:
-                logging.getLogger(__name__).info('evidence gate skipped; decision unchanged')
+            except Exception as exc:
+                allowed = False
+                gate_reason = 'gate_error:' + type(exc).__name__
+                logging.getLogger(__name__).warning(
+                    'evidence gate failed on %s: %s', item.id[:44], type(exc).__name__)
+            if not allowed:
+                decision = decision.model_copy(update={
+                    'action': 'REVIEW_PENDING',
+                    'reason_if_not_pushed': 'evidence_gate:' + gate_reason,
+                })
+                logging.getLogger(__name__).info(
+                    'evidence gate parked %s: %s', item.id[:44], gate_reason)
         if decision.action in {'BREAKING','MATERIAL_UPDATE'} and self._recovery_time_state(item)=='unknown':
             # Do not widen the user's one-time history exclusion, or falsely archive
             # a potentially new fact. A precise source update can resolve this gap.
@@ -800,11 +806,16 @@ class AlertWorker:
             ) or build_event_id(item, provisional)
         try:
             review_info = getattr(self, '_last_review', None) or {}
+            # Prefix the stored verdict with whether the reviewer actually ran, so a later
+            # reader can tell "model agreed" from "no verdict was produced".
+            stored_verdict = review_info.get('verdict')
+            if review_info and not review_info.get('executed', True):
+                stored_verdict = 'NOT_EXECUTED:' + str(review_info.get('fallback_reason') or 'unknown')
             self.store.record_judgement(
                 article_id=item.id, action=decision.action,
                 analysis_mode=decision.analysis_mode, new_fact=decision.new_fact_zh or '',
                 event_key=event_id,
-                review_verdict=review_info.get('verdict'),
+                review_verdict=stored_verdict,
                 review_issues=review_info.get('issues') or [])
             self.store.record_verification(
                 article_id=item.id,
@@ -857,11 +868,16 @@ class AlertWorker:
                 previous_facts=previous,
                 on_call=self._record_ai_call)
             summary = '; '.join(f"{issue.field}:{issue.problem[:40]}" for issue in review.issues[:2])
-            # Keep the verdict so judgement_log records what the reviewer actually said.
-            # Without this the whole review column stayed NULL and unable to audit.
-            self._last_review = {'verdict': review.verdict,
-                                 'issues': [issue.model_dump() for issue in review.issues],
-                                 'duplicate_of': review.duplicate_of}
+            # Record WHETHER the review ran and WHAT it concluded as two separate facts.
+            # A verdict of "support" alone cannot distinguish "the model agreed" from "the
+            # call never happened and a fallback filled the field" (PM finding 2026-11-29).
+            self._last_review = {
+                'executed': True,
+                'verdict': review.verdict,
+                'issues': [issue.model_dump() for issue in review.issues],
+                'duplicate_of': review.duplicate_of,
+                'fallback_reason': review.duplicate_of if review.duplicate_of else None,
+            }
             if review.verdict == 'downgrade':
                 return decision.model_copy(update={
                     'action': 'SILENT',
@@ -872,6 +888,14 @@ class AlertWorker:
                     'reason_if_not_pushed': 'independent_review_needs_evidence:' + (summary or 'unverifiable')})
             return decision
         except Exception:
+            # The reviewer never produced a verdict; say so instead of leaving a blank that
+            # later reads like "support".
+            from app.alerts.independent_review import ReviewResult
+            self._last_review = {'executed': False,
+                                 'verdict': ReviewResult().verdict,
+                                 'issues': [],
+                                 'duplicate_of': 'review_exception',
+                                 'fallback_reason': 'review_exception'}
             logging.getLogger(__name__).info('independent review unavailable; first pass kept')
             return decision
 
@@ -1455,4 +1479,7 @@ class AlertWorker:
             )
             queued += int(outbox_id is not None)
         return {"status": "ok", "checked": checked, "queued_edits": queued}
+
+
+
 

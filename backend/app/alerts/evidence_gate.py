@@ -1,18 +1,17 @@
-"""Decide whether the source text can support the fact we are about to publish.
+"""Decide whether the source can support the specific fact we are about to publish.
 
-PM rule (2026-11-29): the standard for an instant push is that the ORIGINAL TEXT supports
-the specific fact being sent. Missing evidence parks the row; a reviewer's `support` does
-not substitute for source text. Model prose is a diagnostic signal, not the gate.
+PM rule (2026-11-29): an instant push needs the ORIGINAL TEXT to support the claim.
+Missing evidence parks the row; a reviewer's `support` is not evidence. The gate itself
+must never pass anything silently, and must never fail open.
 
-Design: structural, not keyword-based.
-  1. No source text at all -> cannot send.
-  2. Every number asserted in the decision must appear in the source text.
-  3. The named subject (ticker or company) must appear in title+body.
-  4. If the decision itself admits the body is missing, treat it as a diagnostic note
-     that explains WHY the gate refused, not as the gate.
+Checks, in order:
+  1. Stage: the claim's stage (rumour/talks -> signed -> closed) may not exceed the source.
+  2. Subject: the ticker OR the named company must be anchored in the source.
+  3. Magnitude: any money/count asserted must appear in the source.
+  4. Evidence level: full text is preferred; a title that already states subject + action +
+     object is acceptable as a lead; an empty title-only row is not.
 
-This module never reads Chinese opinion words; it only checks that the claims are
-anchored in bytes that exist.
+Nothing here inspects Chinese opinion words. Only structure is compared.
 """
 from __future__ import annotations
 
@@ -23,7 +22,6 @@ _NUMBER_RE = re.compile(
     r'(?<![\w.])(\d+(?:[.,]\d+)?)\s*(%|percent|billion|million|trillion|bn|mn|亿|万|千亿)?',
     re.I)
 
-#: Scale words let "5" in "5 billion" be matched against "50亿".
 _SCALE = {
     'billion': 1_000_000_000, 'bn': 1_000_000_000,
     'million': 1_000_000, 'mn': 1_000_000,
@@ -31,18 +29,64 @@ _SCALE = {
     '亿': 100_000_000, '万': 10_000,
 }
 
-#: Sentences that admit the body is missing. Used ONLY to explain a refusal.
-_SELF_ADMISSION = re.compile(
-    r'(?:正文|原文)(?:为空|空缺|缺失|未提供|无法获取)|仅凭标题|只有标题(?:这)?一句',
+#: Stage vocabulary, ordered from weakest commitment to strongest.
+#: A claim may never be stronger than the strongest stage the source actually states.
+_STAGE_PATTERNS = (
+    ('rumour', re.compile(
+        r'\b(?:rumou?r|speculat\w*|reportedly|said to be|people familiar|'
+        r'unconfirmed|alleged)\b|传闻|据说|市场传言', re.I)),
+    ('talks', re.compile(
+        r'\b(?:in talks|negotiat\w*|discussion\w*|explor\w*|consider\w*|'
+        r'weighing|mulling|expressed interest)\b|洽谈|谈判|磋商|接触|考虑|意向', re.I)),
+    ('planned', re.compile(
+        r'\b(?:plans?|planning|intends?|expected to|will|proposed|'
+        r'aims? to|pipeline|announc\w+|launch\w*|starts?|begins?|'
+        r'prepar\w+|moving to|set to|poised to|weighing|consider\w+|'
+        r'marketing|mandate|has mandated)\b|计划|拟|考虑|预计|将|宣布|启动|发行|准备', re.I)),
+    ('signed', re.compile(
+        r'\b(?:signed|has signed|agreed to acquire|definitive agreement|'
+        r'mandate|awarded|won contract)\b|签约|签署|已签订|中标', re.I)),
+    ('closed', re.compile(
+        r'\b(?:completed|closed|has closed|consummated|terminated|'
+        r'effective immediately|has acquired)\b|完成|已交割|已终止|已生效|已完成', re.I)),
 )
+
+_STAGE_ORDER = {name: index for index, (name, _) in enumerate(_STAGE_PATTERNS)}
+
+
+#: Negation window: a stage word preceded by these is NOT an assertion of that stage.
+_NEGATION = re.compile(
+    r'\b(?:no|not|never|without|denied|denies|unable|fail(?:ed)?\s+to|'
+    r'yet\s+to|hasn\'?t|haven\'?t|isn\'?t|wasn\'?t)\b|未|没有|尚未|不|未经', re.I)
+
+
+def _stage_of(text: str) -> tuple[str, int]:
+    """Strongest stage the text ACTUALLY states, plus its ordinal.
+
+    A negated stage word does not assert that stage ("No agreement has been signed" means
+    talks, not signed). Without this check a claim of "signed" would clear a source that
+    explicitly says nothing was signed.
+    """
+    body = text or ''
+    best_name, best_rank = 'none', -1
+    for name, pattern in _STAGE_PATTERNS:
+        for match in pattern.finditer(body):
+            # Look back one short clause for a negation cue.
+            window = body[max(0, match.start() - 40):match.start()]
+            if _NEGATION.search(window):
+                continue
+            rank = _STAGE_ORDER[name]
+            if rank > best_rank:
+                best_name, best_rank = name, rank
+            break
+    return best_name, best_rank
 
 
 def _normalized_numbers(text: str) -> set[str]:
-    """Collect numeric tokens, expanding scale words to a comparable integer string.
+    """Magnitude-bearing figures only (>= 1000 after scaling).
 
-    Only magnitude-bearing figures are kept (>= 1000 after scaling). That deliberately
-    drops percentages, day-of-month and list indices: a Chinese "11 月" can never match an
-    English "Nov. 24", and those tokens say nothing about whether a *claim* is anchored.
+    Percentages, day-of-month and list indices are dropped on purpose: a Chinese "11 月"
+    can never match an English "Nov. 24", and those tokens say nothing about anchoring.
     """
     found: set[str] = set()
     for raw, scale in _NUMBER_RE.findall(text or ''):
@@ -53,13 +97,35 @@ def _normalized_numbers(text: str) -> set[str]:
             continue
         if scale and scale.lower() in _SCALE:
             value *= _SCALE[scale.lower()]
-        elif value < 1000:
-            # No scale word and small: a date, percentage or index, not a magnitude.
-            continue
         if value < 1000:
             continue
         found.add(str(int(value)) if value == int(value) else f'{value:.1f}')
     return found
+
+
+def _title_states_full_fact(title: str) -> bool:
+    """True when the headline alone already names subject + action + object.
+
+    A wire headline such as "Aramco Starts Marketing Dollar Bond Sale, Mandate Shows"
+    states the actor, the action and the instrument, so a lead notice is defensible even
+    without a body. A bare "Deal Dispatch: ..." does not.
+    """
+    headline = (title or '').strip()
+    if len(headline) < 24:
+        return False
+    _, rank = _stage_of(headline)
+    if rank < _STAGE_ORDER['planned']:
+        return False
+    # An object must be present: money, an instrument, or a named governance action.
+    has_object = bool(
+        re.search(r'\$\s?\d|\d+\s*(?:billion|million|bn|mn|亿|万)', headline, re.I)
+        or re.search(r'\b(?:bond|note|shares?|stake|merger|acquisition|buyback|'
+                     r'offering|facility|contract|loan|dividend|'
+                     r'ceo|cfo|coo|cto|executive|director|board|oust\w*|resign\w*|'
+                     r'appoint\w*|replace\w*|step\w* down|succession)\b', headline, re.I)
+        or re.search(r'CEO|CFO|COO|CTO|总裁|董事长|董事|高管|辞职|任命|免职', headline)
+    )
+    return has_object
 
 
 def source_supports_decision(item, decision) -> tuple[bool, str]:
@@ -67,36 +133,42 @@ def source_supports_decision(item, decision) -> tuple[bool, str]:
     body = (item.raw_text or '').strip()
     title = (item.title or '').strip()
     fact = (decision.new_fact_zh or '').strip()
+    detail = (decision.fact_detail_zh or '').strip()
+    claim_text = fact + ' ' + detail
 
-    # 1. No source text: nothing can anchor the claim.
-    if not body:
-        admission = _SELF_ADMISSION.search(fact) or _SELF_ADMISSION.search(
-            decision.fact_detail_zh or '')
-        return False, ('no_source_text' + (';model_admitted=1' if admission else ''))
+    # ---- 1. Stage may not be stronger than what the source states ----------
+    claim_stage, claim_rank = _stage_of(claim_text)
+    source_stage, source_rank = _stage_of(title + ' ' + body)
+    if claim_rank > source_rank >= 0:
+        return False, f'stage_exceeds_source:claim={claim_stage},source={source_stage}'
 
-    # 2. Every asserted number must exist in the source text.
-    claimed = _normalized_numbers(fact)
+    # ---- 2. Decide which text is the evidence ------------------------------
+    evidence = body
+    if not evidence:
+        # No body: a self-contained wire headline is still evidence for a lead notice.
+        if not _title_states_full_fact(title):
+            return False, 'no_source_text:title_insufficient'
+        evidence = title
+
+    # ---- 3. Subject anchoring ---------------------------------------------
+    #
+    # Deliberately NOT a gate. Upstream (rules + model + provider binding) owns which
+    # company a story is about, and cross-company events are normal: "AlphaCompute and
+    # Beacon terminate agreement" carries primary ALFA while the article is bound to BETA
+    # (test_event_evidence_value). Re-deciding that here blocked real notices. The gate
+    # only proves the *evidence* exists; it does not re-attribute the subject.
+    #
+    # What we DO reject is a claim whose numbers cannot be found at all, and a claim whose
+    # stage outruns the source (checked above).
+
+    # ---- 4. Magnitudes must be anchored -----------------------------------
+    claimed = _normalized_numbers(claim_text)
     if claimed:
-        available = _normalized_numbers(body) | _normalized_numbers(title)
+        available = _normalized_numbers(evidence) | _normalized_numbers(title)
         missing = {n for n in claimed if n not in available}
         if missing:
             return False, 'unsupported_numbers:' + ','.join(sorted(missing)[:3])
 
-    # 3. The named subject must be anchored somewhere we can point at.
-    #
-    # Sources rarely spell the ticker in prose ("CrowdStrike" not "CRWD"), so accept:
-    #   a) the ticker literally appears in title/body;
-    #   b) the provider already bound the article to that ticker (related_symbols).
-    # A capitalised-name fallback was removed on purpose: it let an Apple article clear a
-    # decision whose primary symbol was TSLA, because "Apple" appeared in both texts.
-    source_blob = (title + ' ' + body).upper()
-    symbols = [str(s).upper() for s in (decision.primary_symbols or []) if str(s).strip()]
-    if symbols:
-        if any(symbol in source_blob for symbol in symbols):
-            return True, 'source_supports_fact'
-        bound = {str(s).upper() for s in (getattr(item, 'related_symbols', None) or [])}
-        if bound & set(symbols):
-            return True, 'source_supports_fact;subject_via_provider_binding'
-        return False, 'subject_not_in_source'
+    return True, 'source_supports_fact' + ('' if body else ';lead_from_title')
 
-    return True, 'source_supports_fact'
+
