@@ -396,18 +396,20 @@ function New-LaunchBatchFile {
         [string]$StdErrPath
     )
     $baseDir = Split-Path -Parent ([System.IO.Path]::GetFullPath($Path))
-    $lines = @('@echo off')
+    $lines = @('@echo off', 'chcp 65001 >nul')
     if ($WorkingDirectory) {
         $lines += ('cd /d "' + (ConvertTo-BatchPath -Path $WorkingDirectory -BaseDir $baseDir) + '"')
     }
     foreach ($key in ($Environment.Keys | Sort-Object)) {
         $lines += ('set "' + $key + '=' + [string]$Environment[$key] + '"')
     }
-    $cmd = ConvertTo-CommandLineArgument (ConvertTo-BatchPath -Path $FilePath -BaseDir $baseDir)
+    $cmd = '"' + (ConvertTo-BatchPath -Path $FilePath -BaseDir $baseDir) + '"'
     foreach ($arg in $Arguments) {
         $value = $arg
         if ([System.IO.Path]::IsPathRooted($arg)) {
             $value = ConvertTo-BatchPath -Path $arg -BaseDir $baseDir
+            $cmd = $cmd + ' "' + $value + '"'
+            continue
         }
         $cmd = $cmd + ' ' + (ConvertTo-CommandLineArgument $value)
     }
@@ -415,8 +417,8 @@ function New-LaunchBatchFile {
     if ($StdErrPath) { $cmd = $cmd + ' 2> "' + (ConvertTo-BatchPath -Path $StdErrPath -BaseDir $baseDir) + '"' }
     $lines += $cmd
     $text = ($lines -join "`r`n") + "`r`n"
-    # 内容已保证为纯 ASCII；仍按 ANSI 写入以兼容任何 cmd 代码页。
-    [System.IO.File]::WriteAllText($Path, $text, [System.Text.Encoding]::Default)
+    # 数据库等路径可含中文；先切换 cmd 代码页，再按无 BOM 的 UTF-8 写入。
+    [System.IO.File]::WriteAllText($Path, $text, (New-Object System.Text.UTF8Encoding($false)))
     return $Path
 }
 

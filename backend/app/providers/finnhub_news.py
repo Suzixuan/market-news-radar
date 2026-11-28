@@ -155,6 +155,44 @@ class FinnhubNewsProvider(SymbolNewsProvider, NewsProvider):
                 )
         return list(items_by_id.values())
 
+    async def fetch_history_page(self, symbols: list[str], *, since: datetime,
+                                 until: datetime, cursor: str | None = None):
+        """Untruncated company/day response; upstream completeness stays unknown."""
+        from datetime import timedelta
+        from app.catchup.models import HistoryPage, utc
+        since, until = utc(since), utc(until)
+        if (len(symbols) != 1 or cursor or since >= until
+                or since.date() != (until - timedelta(microseconds=1)).date()):
+            raise ValueError("Finnhub history requires one symbol and one UTC day")
+        if not self.configured:
+            raise NewsProviderError("Finnhub credentials missing",
+                                    reason_code=REASON_CREDENTIALS_MISSING)
+        if self._client is None:
+            await self.connect()
+        if self.limiter is not None:
+            await self.limiter.acquire()
+        payload = await request_json(
+            self._client, "GET", f"{self.base_url}{_COMPANY_NEWS_PATH}",
+            provider=self.name,
+            params={"symbol": symbols[0], "from": _iso_date(since),
+                    "to": _iso_date(until - timedelta(microseconds=1))},
+            headers={"X-Finnhub-Token": self.api_key},
+            max_bytes=self.response_max_bytes)
+        if not isinstance(payload, list):
+            raise NewsProviderError("invalid company history response",
+                                    reason_code="provider_error")
+        fetched, items, rejected = self._now(), [], 0
+        for row in payload:
+            item = news_item_from_finnhub_company_news(
+                row, query_symbol=symbols[0], fetched_at_utc=fetched)
+            if item is None:
+                rejected += 1
+            elif since <= item.published_at_utc < until:
+                items.append(item)
+        return HistoryPage(tuple(items), len(payload), rejected=rejected,
+                           completeness_known=False,
+                           reason="unpaginated_upstream_coverage_unknown")
+
     # ---------- 内部 ----------
 
     def _now(self) -> datetime:

@@ -161,7 +161,7 @@ class QuotePipeline:
 
     def _fail(self, exc: Exception, attempt: int) -> None:
         self.status.state = "unavailable" if not self._ever_connected else "reconnecting"
-        self.status.last_error = str(exc)[:500]
+        self.status.last_error = type(exc).__name__
         # M8.1（additive）：把 provider 的稳定原因码透传给状态 API/UI；无则 None
         self.status.reason_code = getattr(exc, "reason_code", None)
         self.status.reconnect_attempt = attempt

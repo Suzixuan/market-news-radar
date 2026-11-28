@@ -1,4 +1,4 @@
-"""MoomooQuoteProvider 定向回归。
+"""MoomooQuoteProvider 定向回归（D_REPAIR_M1_1 复现 1–5）。
 
 策略：把 SDK 模块属性替换为 fake 后 reload provider 模块，从而在无 OpenD/网络下
 验证 callback 单参数签名、父类契约、队列溢出、context 关闭语义；

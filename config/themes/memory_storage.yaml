@@ -1,0 +1,472 @@
+# MEMORY_STORAGE｜唯一可运行 Theme 配置（TTE0/TTE1）
+#
+# - 集中配置：family / 关系 / 模式规则的唯一来源；不把 MU/SNDK/DRAM/NAND 散落硬编码。
+# - 只使用确定性正则 + 已有 Provider metadata / Story / 配置关系；不调用 AI，
+#   不用情绪 polarity、rating/confidence 阈值或新闻分数替代 Thesis。
+# - benchmarks 仅作占位：本轮禁读行情，不产生任何 Evidence。
+# - notification_policy.enabled 必须为 false（本轮不产生 Theme Telegram / outbox）。
+
+theme_id: MEMORY_STORAGE
+display_name: "MEMORY / STORAGE"
+
+# 第一版固定成员，不自行扩大成整个半导体宇宙。STX 可读其已有相关新闻，但不扩 watchlist/scheduler。
+members: [MU, SNDK, WDC, STX]
+
+# 仅占位（TTE3 才接价格）——本轮不读取任何行情。
+benchmarks: [SMH, QQQ, SOXX]
+
+trusted_entities:
+  - MU
+  - SNDK
+  - WDC
+  - STX
+  - SKHY
+  - SAMSUNG
+  - KIOXIA
+  - TOSHIBA
+  - NETLIST
+
+aliases:
+  MU: ["Micron", "Micron Technology"]
+  SNDK: ["SanDisk", "Sandisk"]
+  WDC: ["Western Digital"]
+  STX: ["Seagate", "Seagate Technology"]
+  SKHY: ["SK Hynix", "SK hynix", "SKHY"]
+
+# 主体语义关键词：与 members/aliases/可信实体或产业链关键词共同命中才算主题候选。
+# 只放**高信号存储产业词**（含 supply/pricing 等中等强度事实词），不放泛市场词。
+keywords:
+  - memory
+  - nand
+  - hbm
+  - dram
+  - ssd
+  - storage
+  - hard disk
+  - hard drive
+  - hdd
+  - flash
+  - wafer
+  - contract pricing
+  - pricing
+  - capacity
+  - supply
+  - shortage
+  - inventory
+  - capex
+
+# 上下文关键词：只在配合具体载体时使用（单独出现不构成 Evidence）。
+context_keywords:
+  - ai data center
+  - data center
+  - data centre
+  - server
+  - hyperscaler
+  - enterprise ssd
+  - inference
+  - humanoid robot
+
+# watchlist 里真实存在的 ticker 代码：作为产品词时才允许匹配，避免与 ticker 混同。
+ambiguous_entity_tokens: [DRAM]
+
+# 已归因上游原始报告的 slug 映射（用于 root source 识别）。
+upstream_slug_map:
+  reuters: "Reuters"
+  nikkei: "Nikkei"
+  bloomberg: "Bloomberg"
+  "mk exclusive": "MK (Korea)"
+  "the information": "The Information"
+  cnbc: "CNBC"
+  trendforce: "TrendForce"
+  "wall street journal": "WSJ"
+  wsj: "WSJ"
+
+# Yahoo / Benzinga 是典型聚合转载体：无法证明原始来源时 root = unknown（不计独立贡献）。
+upstream_transport_hints: [Yahoo, Benzinga, ChartMill, Fintel, MarketWatch, Zacks]
+# 分析平台明确归因分析师的稿件。
+analyst_transport_hints: [SeekingAlpha]
+analyst_source_domains: [seekingalpha.com]
+
+# --- TTE2 观察层（只影响调度；默认关闭，不改任何冻结规则/门槛/可见性规则）---
+# 可见性一律由"观察绑定"（max(persisted_at, 版本绑定 evaluated_at)）决定，
+# 不用 published + 固定预算猜；因此这里没有可见性/延迟参数。
+shadow:
+  # 观察入口必须显式 --enable 才聚合；这里保持 false。
+  enabled: false
+  # 持续模式的最小间隔秒数（shadow-loop）。
+  interval_seconds: 60
+  # 持续模式的轮次上限；null = 不限（仍可被停止信号中断）。
+  max_cycles: null
+  # 单轮最多消费的新观察版本数；null = 不限（超出留 backlog，计算与水位同时受限）。
+  max_versions_per_cycle: null
+
+# 官方域名与明确主体共同证明公司原站披露；二手文章的公司名/guidance不构成证明。
+official_source_domains:
+  MU: [micron.com]
+  SNDK: [sandisk.com]
+  WDC: [westerndigital.com]
+  STX: [seagate.com]
+  SKHY: [skhynix.com]
+
+# 官方披露/公司口径标记。大小写不敏感的自定义新增请写在这里；
+# 成员公司名的 “<公司/别名> says|said|CEO/CFO says” 组合由代码按 members/aliases 自动推导。
+official_markers:
+  - "company said"
+  - "companies said"
+  - "says cfo"
+  - "says ceo"
+  - "said cfo"
+  - "said ceo"
+  - "cfo says"
+  - "ceo says"
+  - "guidance"
+  - "press release"
+  - "announced"
+  - "8-k"
+  - "10-q"
+  - "10-k"
+  - "sec filing"
+
+# 转载/归因标记：出现即认为是二手转述，root 取声明的上游。
+attribution_markers:
+  - "reported earlier"
+  - "reported october"
+  - "reported september"
+  - "exclusive"
+  - "- reuters"
+  - "- nikkei"
+  - "- bloomberg"
+  - "- mk exclusive"
+  - "according to"
+  - "via "
+  - "report says"
+  - "reportedly"
+
+# 核心论点（invalidated 必须指向其中之一）。
+core_premises:
+  - id: AI_MEMORY_DEMAND
+    statement: "AI/数据中心相关内存与存储需求持续增长且具持续性（不是泛泛 AI 概念）"
+    families: [DEMAND, CUSTOMER, PRODUCT_MIX]
+  - id: TIGHT_SUPPLY
+    statement: "存储供给紧张/供给纪律尚未缓解"
+    families: [SUPPLY, INVENTORY]
+  - id: RISING_PRICING
+    statement: "内存/存储合约价格或 ASP 处于上行"
+    families: [PRICING]
+
+# 固定 family 集（原文 §7，不得自行发明新分类）。
+# UNKNOWN 是内部待审出口；PRICE_CONFIRMATION / ROTATION 本轮只作 schema/配置占位，
+# 不计算、不采集，也不能用来凑 forming。
+evidence_families:
+  - DEMAND
+  - SUPPLY
+  - PRICING
+  - INVENTORY
+  - CAPEX
+  - CUSTOMER
+  - PRODUCT_MIX
+  - INDUSTRY
+  - ANALYST
+  - ROTATION
+  - PRICE_CONFIRMATION
+  - MACRO
+  - COUNTER_EVIDENCE
+  - UNKNOWN
+
+# forming 至少要有一个高价值 family 贡献（不得删减）。
+high_value_families: [DEMAND, SUPPLY, PRICING, INVENTORY, CUSTOMER, CAPEX]
+
+# 有序 family 规则：第一个命中的赢。质量层级只用于独立性/加强判定，不展示给用户。
+# 硬规则：泛泛 “AI” 不算需求；股价目标/评级只能是 ANALYST；why-rally 由 post_hoc_patterns 压制。
+claim_families:
+  # --- CUSTOMER：大客户订单 / 长约 -------------------------------------
+  - id: customer_five_year_contract
+    family: CUSTOMER
+    quality_tier: HIGH
+    core_premise: AI_MEMORY_DEMAND
+    pattern: "(?i)(?:sign(?:ed|s)?|ink(?:ed|s)?|secur(?:ed|es)|award(?:ed|s)?|signed)[^.]{0,60}(?:five[- ]year|multi[- ]year|long[- ]term|multi-year|5[- ]year)[^.]{0,40}(?:memory|storage|supply|contract|agreement|deal)|(?:five[- ]year|multi[- ]year)[^.]{0,40}(?:memory|storage)[^.]{0,20}(?:contract|agreement|deal)"
+  - id: customer_contract_book
+    family: CUSTOMER
+    quality_tier: HIGH
+    core_premise: AI_MEMORY_DEMAND
+    pattern: "(?i)contract book|output is[^.]{0,20}already committed|already committed|prepaid|pre-?payment|capacity is sold out"
+  - id: customer_hyperscaler_demand
+    family: CUSTOMER
+    quality_tier: MEDIUM
+    core_premise: AI_MEMORY_DEMAND
+    pattern: "(?i)(?:hyperscaler|microsoft|google|amazon|aws|meta|oracle|xai|openai)[^.]{0,60}(?:order|contract|commit|demand|buy|purchase|deal)"
+
+  # --- INVENTORY：渠道/客户/厂商库存 ----------------------------------
+  - id: inventory_build
+    family: INVENTORY
+    quality_tier: HIGH
+    core_premise: TIGHT_SUPPLY
+    pattern: "(?i)inventor(?:y|ies)[^.]{0,30}(?:normaliz|declin|fell|fall|drop|shrank|tight|low|lean|below|drawdown)|(?:normaliz|declin|fell|fall|drop|shrink|tight|lean|drawdown)[^.]{0,30}inventor(?:y|ies)"
+  - id: inventory_glut
+    family: INVENTORY
+    quality_tier: HIGH
+    core_premise: TIGHT_SUPPLY
+    pattern: "(?i)inventor(?:y|ies)[^.]{0,30}(?:surge|build|building|glut|pile|piling|backlog|excess|oversupply|rise|jump|soar)"
+
+  # --- PRICING：合约价 / 现货价 / ASP / 定价指引 ----------------------
+  - id: pricing_hbm_triple
+    family: PRICING
+    quality_tier: HIGH
+    core_premise: RISING_PRICING
+    pattern: "(?i)(?:triple|doubl(?:e|ing)|hike|hik(?:e|ing)|rais(?:e|ing)|increas(?:e|ing)|surg(?:e|ing)|jump(?:ing)?)[^.]{0,30}(?:hbm|dram|nand|memory)[^.]{0,20}(?:price|pricing|cost|contract)|(?:hbm|dram|nand|memory)[^.]{0,20}(?:price|pricing)[^.]{0,30}(?:triple|doubl|hike|ris(?:e|ing)|surge|jump|up)"
+  - id: pricing_contract_up
+    family: PRICING
+    quality_tier: HIGH
+    core_premise: RISING_PRICING
+    pattern: "(?i)(?:contract|spot|asp|average selling)[^.]{0,25}(?:price|pricing)[^.]{0,30}(?:ris(?:e|ing)|improv|up|higher|increas|gain|firm)|(?:ris(?:e|ing)|improv|higher|increas|gain|firm)[^.]{0,25}(?:contract|spot|asp|average selling)[^.]{0,20}(?:price|pricing)|pricing[^.]{0,20}(?:improv|firm|up)"
+  - id: pricing_guidance_up
+    family: PRICING
+    quality_tier: HIGH
+    core_premise: RISING_PRICING
+    pattern: "(?i)price (?:increase|hike)s?|raising prices|pricing power|(?:price|pricing)[^.]{0,20}(?:guidance|outlook)[^.]{0,20}(?:up|rais|higher|improv)"
+  - id: pricing_pressure
+    family: PRICING
+    quality_tier: HIGH
+    core_premise: RISING_PRICING
+    pattern: "(?i)memory (?:cost|price)s?[^.]{0,30}(?:surge|crimp|pressure|squeeze|raising|raise|jump|soar)|(?:cost|price)s?[^.]{0,25}(?:crimp|pressure|squeeze)[^.]{0,25}margin"
+  - id: pricing_competition
+    family: PRICING
+    quality_tier: HIGH
+    core_premise: RISING_PRICING
+    pattern: "(?i)price (?:war|competition|cut)s?|pricing (?:pressure|competition|war)|(?:cut|lower|reduc)[^.]{0,25}(?:hbm|dram|nand|memory)[^.]{0,20}price"
+
+  # --- CAPEX：扩产 / 减产 / 设备 / 产能迁移 ---------------------------
+  - id: capex_hdd_expansion
+    family: CAPEX
+    quality_tier: HIGH
+    pattern: "(?i)(?:doubl(?:e|ing)|expand(?:ing|s)?|rais(?:e|ing)|increas(?:e|ing)|boost(?:ing)?)[^.]{0,40}(?:hard disk|hard drive|hdd|nand|dram|memory|wafer)[^.]{0,30}(?:output|capacity|supply|production|plant|fab)|(?:output|capacity|supply)[^.]{0,30}(?:doubl|expand|increas|rais)|(?:nand|dram|memory|wafer|hdd|hard disk|hard drive)[^.]{0,20}(?:capacity|output)[^.]{0,30}(?:doubl|expand|increas|rais|boost)|(?:capacity|output)[^.]{0,30}(?:doubl|expand|increas|rais|boost)"
+  - id: capex_equipment_orders
+    family: CAPEX
+    quality_tier: MEDIUM
+    pattern: "(?i)(?:equipment|tool|euv|deposition|etch)[^.]{0,30}(?:order|backlog|bookings|investment)|(?:capex|capital expenditure)[^.]{0,30}(?:rais|increas|expand|cut|reduc|misconception|50 billion|\\$\\d+ ?billion)"
+
+  # --- DEMAND：必须有具体载体，泛泛 AI 不匹配 -------------------------
+  - id: demand_hbm
+    family: DEMAND
+    quality_tier: HIGH
+    core_premise: AI_MEMORY_DEMAND
+    pattern: "(?i)\\bhbm\\b[^.]{0,40}(?:demand|shortage|tight|crunch|runway|capacity|allocation|momentum|mix|ramp|supply|sold out|booked)|(?:demand|shortage|tight|crunch|momentum|allocation)[^.]{0,40}\\bhbm\\b"
+  - id: demand_ai_memory
+    family: DEMAND
+    quality_tier: HIGH
+    core_premise: AI_MEMORY_DEMAND
+    pattern: "(?i)ai[^.]{0,30}(?:memory|storage|dram|nand|ssd|hbm)[^.]{0,30}(?:demand|crunch|boom|supercycle|cycle|need|outrunning supply|surge|spending|workload|runway)|(?:memory|storage|dram|nand|ssd|hbm)[^.]{0,25}(?:demand|crunch|boom|supercycle|shortage|need)[^.]{0,25}ai"
+  - id: demand_nand_revenue
+    family: DEMAND
+    quality_tier: HIGH
+    core_premise: AI_MEMORY_DEMAND
+    pattern: "(?i)(?:nand|dram|memory|hbm|storage)[^.]{0,25}(?:revenue|sales)[^.]{0,25}(?:surge|jump|soar|grew|grow|rose|rise|record|\\+\\d+%|\\d{2,}%)|(?:revenue|sales)[^.]{0,25}(?:surge|jump|soar|grew|grow|rose|record)[^.]{0,25}(?:nand|dram|memory|hbm|storage)"
+  - id: demand_ai_storage_need
+    family: DEMAND
+    quality_tier: MEDIUM
+    core_premise: AI_MEMORY_DEMAND
+    pattern: "(?i)ai[^.]{0,40}(?:storage needs|needs massive storage|need so much storage|data centers need|massive storage)|(?:inference|training)[^.]{0,40}(?:memory|storage|ssd|dram|nand|capacity)"
+  - id: demand_server_memory
+    family: DEMAND
+    quality_tier: MEDIUM
+    core_premise: AI_MEMORY_DEMAND
+    pattern: "(?i)(?:server|enterprise|data ?cent(?:er|re)|cloud)[^.]{0,30}(?:memory|storage|ssd|dram|nand)[^.]{0,25}(?:demand|growth|ramp|mix|need|spend|buy|order)|(?:memory|storage|ssd)[^.]{0,25}(?:server|enterprise|data ?cent(?:er|re)|cloud)[^.]{0,25}(?:demand|growth|ramp|need)"
+  - id: demand_device_memory
+    family: DEMAND
+    quality_tier: MEDIUM
+    core_premise: AI_MEMORY_DEMAND
+    pattern: "(?i)(?:humanoid|robot|robotaxi|self-driving|handset|smartphone|pc|notebook|laptop|phone)[^.]{0,40}(?:needs?|requires?|demand)[^.]{0,25}(?:gb|memory|ram|storage|nand|ssd)|(?:gb|gigabyte)s?[^.]{0,20}(?:of )?(?:memory|ram|storage)[^.]{0,30}(?:each|per)"
+
+  # --- SUPPLY：产能/供给纪律/中断 -------------------------------------
+  - id: supply_hbm_allocation
+    family: SUPPLY
+    quality_tier: HIGH
+    core_premise: TIGHT_SUPPLY
+    pattern: "(?i)hbm[^.]{0,40}(?:capacity|allocation|sold out|booked|committed|tight|shortage|constraint)|(?:capacity|allocation)[^.]{0,40}hbm|sold out[^.]{0,30}(?:capacity|output|allocation|booked)"
+  - id: supply_discipline
+    family: SUPPLY
+    quality_tier: HIGH
+    core_premise: TIGHT_SUPPLY
+    pattern: "(?i)(?:supply|production)[^.]{0,30}(?:discipline|cut|reduc|constraint|restrict|tight|shortage)|(?:discipline|cut|reduc|constraint|restrict)[^.]{0,30}(?:nand|dram|memory|wafer) (?:supply|production|output)"
+  - id: supply_tightness
+    family: SUPPLY
+    quality_tier: HIGH
+    core_premise: TIGHT_SUPPLY
+    pattern: "(?i)(?:memory|dram|nand|hbm|storage)[^.]{0,30}(?:shortage|short ?supply|tight(?:er|ness)?|crunch|squeeze|sold out|constrain)|(?:shortage|tight(?:er|ness)?|crunch|squeeze)[^.]{0,30}(?:memory|dram|nand|hbm|storage)"
+  - id: supply_disruption
+    family: SUPPLY
+    quality_tier: MEDIUM
+    core_premise: TIGHT_SUPPLY
+    pattern: "(?i)(?:strike|outage|disruption|halt(?:ed)?|shutdown|fire|earthquake)[^.]{0,40}(?:memory|dram|nand|hbm|plant|fab|wafer|production)"
+
+  # --- INDUSTRY：广泛行业事实（不重复归入其他 family） ----------------
+  - id: industry_memory_facts
+    family: INDUSTRY
+    quality_tier: MEDIUM
+    pattern: "(?i)(?:memory|dram|nand|hbm|storage)[^.]{0,30}(?:market|industry|cycle|peak|upcycle|downturn|supercycle|rebalanc|valuation|oversupply)|(?:market|industry|cycle|peak|downcycle)[^.]{0,30}(?:memory|dram|nand|hbm|storage)"
+
+  # --- ANALYST：只能低一级，不得单靠目标价/评级形成 Thesis -----------
+  - id: analyst_view
+    family: ANALYST
+    quality_tier: LOW
+    pattern: "(?i)price target|raises? (?:its )?(?:\\w+ )?target|lifts? (?:its )?(?:\\w+ )?target|target (?:moves?|raised|cut|lowered)|upgrade[sd]? |downgrade[sd]? |(?:maintains|reiterates)[^.]{0,20}(?:outperform|buy|neutral|sell)|analyst|broker|rating|top pick|strong buy|bull of the day|overweight|underweight"
+
+  # --- MACRO：只有在明确传导到内存成本/需求时才计入 -------------------
+  - id: macro_transmission
+    family: MACRO
+    quality_tier: LOW
+    pattern: "(?i)(?:memory|storage|dram|nand) (?:cost|price)s?[^.]{0,40}(?:inflation|tariff|yuan|currency|fed|rate)|(?:tariff|interest rate)[^.]{0,40}(?:memory|storage|dram|nand)"
+
+# 反证规则（主动收集；不得只搜支持自己观点的新闻）。
+#
+# `outcome` 是冻结语义，决定它能走到哪一步：
+#   - premise_refutation：明确指出核心 premise 不再成立 → 才允许 invalidated
+#   - counter_signal    ：重要的近期反证（新供给、需求下修、看空观点）→ 只允许 weakening
+#
+# 注意：counter_signal **不绑 core_premise**，因此它既不 veto forming、也不 invalidate；
+# 只有 premise_refutation 才带 core_premise 并允许推翻。
+counter:
+  - id: counter_supply_addition
+    pattern: "(?i)(?:doubl(?:e|ing)|expand(?:ing|s)?|increas(?:ing|e|es)?|boost(?:ing)?|add(?:ing)?)[^.]{0,40}(?:hard disk|hard drive|hdd|nand|dram|memory|wafer)[^.]{0,30}(?:output|capacity|supply|production|plant|fab)|(?:output|capacity|supply)[^.]{0,30}(?:doubl|expand|increas|rais)"
+    family: SUPPLY
+    core_premise: TIGHT_SUPPLY
+    outcome: counter_signal
+    quality_tier: HIGH
+    fact: "供给方宣布扩产：新增供给压力，削弱供给紧张论点（尚不足以推翻 premise）"
+  - id: counter_premise_supply_easing
+    pattern: "(?i)(?:supply|shortage|crunch|squeeze|tight(?:ness)?)[^.]{0,30}(?:catching up|easing|eases|eased|is over|ending|to end|resolv)|(?:catching up)[^.]{0,30}(?:supply|shortage)"
+    family: SUPPLY
+    core_premise: TIGHT_SUPPLY
+    outcome: premise_refutation
+    priority_over_family: true
+    quality_tier: PRIMARY
+    fact: "供给追上需求：明确推翻“供给紧张”核心 premise"
+  - id: counter_premise_pricing_pressure
+    pattern: "(?i)pricing pressure is building|(?:pricing|price) pressure[^.]{0,20}(?:building|rising|increasing|mounting)"
+    family: PRICING
+    core_premise: RISING_PRICING
+    outcome: premise_refutation
+    priority_over_family: true
+    quality_tier: PRIMARY
+    fact: "定价压力正在累积：明确推翻“价格上行”核心 premise"
+  - id: counter_pricing_decline_refutation
+    pattern: "(?i)(?:price|pricing|asp)[^.]{0,25}(?:cut|declin|fall|fell|drop|lower|weak|soft)[^.]{0,25}(?:contract|nand|dram|memory|hbm)"
+    family: PRICING
+    core_premise: RISING_PRICING
+    outcome: premise_refutation
+    priority_over_family: true
+    quality_tier: PRIMARY
+    fact: "合约价格下调：明确推翻“价格上行”核心 premise"
+  - id: counter_pricing_decline
+    pattern: "(?i)(?:price|pricing|asp)[^.]{0,25}(?:cut|declin|fall|fell|drop|lower|weak|soft|down)"
+    family: PRICING
+    core_premise: RISING_PRICING
+    outcome: counter_signal
+    priority_over_family: true
+    quality_tier: HIGH
+    fact: "定价转弱：削弱价格上行论点（尚不足以推翻）"
+  - id: counter_oversupply
+    pattern: "(?i)oversupply|supply glut|glut|excess supply|capacity expansion (?:wave|cycle)"
+    family: INVENTORY
+    core_premise: TIGHT_SUPPLY
+    outcome: counter_signal
+    priority_over_family: true
+    quality_tier: HIGH
+    fact: "供给过剩/产能扩张潮：冲击供给紧张论点"
+  - id: counter_demand_cut
+    pattern: "(?i)demand (?:cut|decline|slow|weaken|soften|fade)|cut[^.]{0,20}(?:memory|storage|dram|nand)[^.]{0,20}(?:order|demand)|order cancellation|cancels?[^.]{0,20}order"
+    family: DEMAND
+    core_premise: AI_MEMORY_DEMAND
+    outcome: counter_signal
+    priority_over_family: true
+    quality_tier: HIGH
+    fact: "需求下修/订单取消：冲击需求持续性论点"
+  - id: counter_downgrade
+    pattern: "(?i)downgrade[sd]? |cut(?:s)? (?:to|its) (?:hold|sell|underperform)|bearish|end of the ai trade|inventor(?:y|ies) doesn'?t lie"
+    family: COUNTER_EVIDENCE
+    core_premise: AI_MEMORY_DEMAND
+    outcome: counter_signal
+    quality_tier: MEDIUM
+    fact: "明确看空/降级观点（非一手事实，低权重反证）"
+
+# Post-hoc 评论判据（无新事实时不得成为前置因果证据）。
+post_hoc_patterns:
+  - "(?i)why (?:did|is|are|has|have) [^?]{0,40}(?:stock|shares?|surg|jump|soar|fall|drop|sink|tumble|crash|rally|rise)"
+  - "(?i)what (?:the|this) (?:rally|selloff|drop|move|surge|memory|storage|chip|ai)? ?(?:rally|selloff|drop|move|surge)? ?means"
+  - "(?i)what (?:the|this) .{0,24} means for"
+  - "(?i)what would you have needed to notice"
+  - "(?i)here'?s why [^.]{0,30}(?:stock|shares)"
+  - "(?i)(?:stock|shares) (?:soar|surge|jump|sink|tumble|crash|slip|fall|drop|dip|rally|gain|rose|fell)[^.]{0,20}(?:today|monday|tuesday|wednesday|thursday|friday|premarket|pre-bell|midday|late)"
+  - "(?i)live coverage"
+  - "(?i)stocks? (?:that )?explain today'?s market"
+  - "(?i)stock market today"
+  - "(?i)what changed for"
+  - "(?i)sector update|market wrap|market roundup|weekly review|this week on wall street|final trades|halftime report|mad dash"
+  - "(?i)prediction:|here'?s what \\$|here'?s how much \\$"
+  - "(?i)(?:could|will) (?:double|triple|soar|surge|rally|be worth)[^.]{0,30}(?:by 20\\d\\d|in 12 months|next year)"
+  - "(?i)\\$\\d+ invested"
+
+# 价格走强/异动表述（本轮无价格数据，仅用于识别“只有价格叙事、无新基本面”的稿件）。
+price_action_patterns:
+  - "(?i)(?:stock|shares?) (?:rises?|rose|gains?|gained|climbs?|climbed|jumps?|jumped|soars?|soared|surges?|surged|rall(?:y|ies|ied)|higher|record high)"
+  - "(?i)(?:stock|shares?) (?:falls?|fell|drops?|dropped|sinks?|sank|tumbles?|tumbled|slips?|slipped|declines?|declined|lower|slides?|slid)"
+
+windows:
+  recent_hours: 6
+  primary_hours: 24
+  background_hours: 72
+
+default_ttl_hours: 72
+
+# 显式长 TTL 的原始事实类别：多年长约与已宣布扩产计划不会 72 小时过期。
+long_ttl_families: [CUSTOMER, CAPEX]
+long_ttl_hours: 720
+
+ttl_overrides:
+  PRICING: 72
+
+notification_policy:
+  enabled: false
+  channel: disabled
+
+fact_text_max_chars: 240
+
+# 不得擅自修改的 forming 结构条件。
+strict_thresholds:
+  min_independent_evidence: 3
+  min_families: 2
+  min_independent_source_events: 2
+
+# Trusted relationships：必须指向可审计的真实产业关系。
+# 泛泛“AI”、行业同板块、ticker provider related 标签不能自动等于需求证据。
+trusted_relationships:
+  - id: nand_flash_supply_chain
+    from: SNDK
+    to: WDC
+    basis: "SNDK 与 WDC 同属 NAND/HDD 存储供给端，二者产能与价格周期共享同一产业供需面（公开行业结构事实）"
+    verified: true
+    families: [SUPPLY, PRICING, INVENTORY, CAPEX]
+  - id: hdd_duopoly
+    from: STX
+    to: WDC
+    basis: "STX 与 WDC 是近线 HDD 双寡头，Toshiba 为第三家供给方（公开行业结构事实）"
+    verified: true
+    families: [SUPPLY, PRICING, CAPEX]
+  - id: dram_hbm_producer
+    from: MU
+    to: SKHY
+    basis: "MU 与 SK Hynix（及 Samsung）是 DRAM/HBM 主要生产者，HBM 供需与定价直接共享（公开行业结构事实）"
+    verified: true
+    families: [SUPPLY, PRICING, DEMAND]
+  - id: memory_ip_licensing
+    from: MU
+    to: NETLIST
+    basis: "Netlist 为内存专利授权方，与 MU/Samsung 存在已公开的专利许可与诉讼关系"
+    verified: true
+    families: [INDUSTRY]
+  - id: ai_infra_storage_pull
+    from: MU
+    to: SNDK
+    basis: "AI 数据中心 SSD/近线存储需求通过同一存储需求面传导到 NAND 与 HDD 供给方（公开产业关系，非泛泛 AI 概念）"
+    verified: true
+    families: [DEMAND, CUSTOMER]

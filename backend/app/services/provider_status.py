@@ -21,9 +21,12 @@ from app.providers.errors import KNOWN_REASON_CODES
 ROLE_QUOTE = "quote"
 ROLE_NEWS_PRIMARY = "news_primary"
 ROLE_NEWS_SUPPLEMENT = "news_supplement"
+ROLE_NEWS_MOOMOO = "news_moomoo"
+ROLE_NEWS_SEC = "news_sec"
 ROLE_FLASH = "flash"
 
-ROLE_ORDER = (ROLE_QUOTE, ROLE_NEWS_PRIMARY, ROLE_NEWS_SUPPLEMENT, ROLE_FLASH)
+ROLE_ORDER = (ROLE_QUOTE, ROLE_NEWS_PRIMARY, ROLE_NEWS_SUPPLEMENT,
+              ROLE_NEWS_MOOMOO, ROLE_NEWS_SEC, ROLE_FLASH)
 
 STATE_NOT_SELECTED = "not_selected"
 STATE_CREDENTIALS_MISSING = "credentials_missing"
@@ -59,6 +62,9 @@ class ProviderRuntimeEntry:
     stale_after_seconds: float = 900.0
     registered_at_utc: datetime = field(default_factory=utc_now)
     counters: dict = field(default_factory=dict)
+    consecutive_failures: int = 0
+    last_recovery_at_utc: datetime | None = None
+    latency_ms: float | None = None
 
     def is_stale(self, now: datetime) -> bool:
         """新鲜度判定：以最后一次**真实成功**为基准；从未成功则从注册时刻起算。"""
@@ -68,6 +74,12 @@ class ProviderRuntimeEntry:
         return (now - reference).total_seconds() > max(1.0, self.stale_after_seconds)
 
     def as_json(self, now: datetime) -> dict:
+        health_state = (
+            "disabled" if not self.selected else
+            "not_configured" if not self.configured else
+            "healthy" if self.status in {"ok", "connected"} and not self.is_stale(now) else
+            "down" if self.status in {"unavailable", "closed"} else "degraded"
+        )
         return {
             "role": self.role,
             "provider": self.provider,
@@ -83,6 +95,12 @@ class ProviderRuntimeEntry:
             "stale": self.is_stale(now),
             "limited": bool(self.limited),
             "counters": dict(self.counters or {}),
+            "consecutive_failures": self.consecutive_failures,
+            "last_recovery_at_utc": to_utc_iso(self.last_recovery_at_utc),
+            "latency_ms": self.latency_ms,
+            "health_state": health_state,
+            "articles_received": int((self.counters or {}).get("fetched", 0)),
+            "error_type": self.reason_code,
         }
 
 
@@ -152,6 +170,9 @@ class ProviderStatusRegistry:
         now = self._clock()
         entry.last_attempt_at_utc = entry.last_attempt_at_utc or now
         entry.last_success_at_utc = now
+        if entry.consecutive_failures:
+            entry.last_recovery_at_utc = now
+        entry.consecutive_failures = 0
         entry.status = status if status in KNOWN_STATES else "ok"
         entry.reason_code = None
         entry.last_error = None
@@ -173,6 +194,7 @@ class ProviderStatusRegistry:
         if entry is None:
             return
         entry.last_attempt_at_utc = self._clock()
+        entry.consecutive_failures += 1
         entry.reason_code = (
             reason_code if reason_code in KNOWN_REASON_CODES else None
         )
@@ -198,6 +220,17 @@ class ProviderStatusRegistry:
     def snapshot(self) -> list[dict]:
         now = self._clock()
         return [self._entries[role].as_json(now) for role in self.roles()]
+
+    def overall_news_status(self) -> str:
+        news = [entry for entry in self.snapshot()
+                if entry["role"].startswith("news_") and entry["selected"]]
+        if not news:
+            return "disabled"
+        if any(entry["health_state"] == "healthy" for entry in news):
+            return "operational"
+        if any(entry["health_state"] in {"degraded", "not_configured"} for entry in news):
+            return "degraded"
+        return "outage"
 
     def set_configured(self, role: str, configured: bool) -> None:
         entry = self._entries.get(role)
@@ -350,6 +383,10 @@ def build_provider_status_view(
         )
         supplement["status"] = STATE_NOT_SELECTED
     out.append(supplement)
+
+    for role in (ROLE_NEWS_MOOMOO, ROLE_NEWS_SEC):
+        if role in snapshot:
+            out.append(snapshot[role])
 
     flash = snapshot.get(ROLE_FLASH)
     if flash is None:

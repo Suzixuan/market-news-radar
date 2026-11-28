@@ -1,0 +1,55 @@
+{
+  "items": [
+    {
+      "id": "fixture:project-delay",
+      "provider": "fixture",
+      "provider_id": "project-delay",
+      "source": "Fixture Wire",
+      "title": "ACME delays a project payment milestone but continues delivery",
+      "normalized_title": "acme delays project payment milestone continues delivery",
+      "url": "https://example.test/project-delay",
+      "published_at_utc": "2026-09-24T16:00:00Z",
+      "source_time_raw": "2026-09-24T16:00:00Z",
+      "related_symbols": ["ACME"],
+      "raw_text": "ACME said the payment milestone moved by one quarter. It did not cancel the project.",
+      "fetched_at_utc": "2026-09-24T16:01:00Z"
+    },
+    {
+      "id": "fixture:minor-rating",
+      "provider": "fixture",
+      "provider_id": "minor-rating",
+      "source": "Fixture Wire",
+      "title": "ACME target moves to 101 from 100; neutral rating retained",
+      "normalized_title": "acme target moves 101 100 neutral rating retained",
+      "url": "https://example.test/minor-rating",
+      "published_at_utc": "2026-09-24T16:02:00Z",
+      "source_time_raw": "2026-09-24T16:02:00Z",
+      "related_symbols": ["ACME"],
+      "raw_text": "The broker retained neutral and changed only its price target by one percent.",
+      "fetched_at_utc": "2026-09-24T16:03:00Z"
+    }
+  ],
+  "decisions": {
+    "fixture:project-delay": {
+      "action": "BREAKING",
+      "primary_symbols": ["ACME"],
+      "related_symbols": [],
+      "event_type": "项目进展",
+      "new_fact_zh": "公司称付款节点延期一个季度，但项目仍继续交付。",
+      "why_it_matters_zh": "付款时点变化可能影响项目现金流节奏。",
+      "uncertainty_zh": "仅按离线样本原文判断，未核验后续披露。",
+      "evidence_ids": ["fixture:project-delay"]
+    },
+    "fixture:minor-rating": {
+      "action": "SILENT",
+      "primary_symbols": [],
+      "related_symbols": [],
+      "event_type": "评级",
+      "new_fact_zh": "",
+      "why_it_matters_zh": "",
+      "uncertainty_zh": "",
+      "evidence_ids": ["fixture:minor-rating"],
+      "reason_if_not_pushed": "仅小幅目标价变化，评级未变"
+    }
+  }
+}

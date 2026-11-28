@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
@@ -27,15 +28,20 @@ from app.db.database import (
     list_news_identity_matches,
     list_news_items_by_ids,
     news_coverage_by_symbols,
+    record_news_observations,
     upsert_news_items,
 )
 from app.models.news import NewsItem, canonical_url, merge_news_relations
 from app.providers.errors import ProviderError
-from app.providers.news_base import NewsProviderError, SymbolNewsProvider
+from app.providers.news_base import NewsProviderError, SymbolNewsProvider, FlashNewsProvider
 from app.services.news_deduper import NewsDeduper
+from app.services.news_cursor_store import NewsCursorStore
 from app.services.provider_status import (
     ROLE_NEWS_PRIMARY,
     ROLE_NEWS_SUPPLEMENT,
+    ROLE_NEWS_MOOMOO,
+    ROLE_NEWS_SEC,
+    ROLE_FLASH,
     ProviderStatusRegistry,
 )
 
@@ -75,6 +81,8 @@ class WatchlistNewsSyncService:
         mode: str,
         primary: object | None,
         supplement: object | None,
+        flash: FlashNewsProvider | None = None,
+        extra_providers: dict[str, SymbolNewsProvider] | None = None,
         watchlist_symbols: list[str],
         db_path,
         registry: ProviderStatusRegistry,
@@ -86,11 +94,13 @@ class WatchlistNewsSyncService:
         monotonic: Callable[[], float] | None = None,
         random_fn: Callable[[], float] | None = None,
         provider_timeout_seconds: float | None = None,
+        cursor_store: NewsCursorStore | None = None,
     ) -> None:
         self.config = config
         self.mode = mode
         self.db_path = db_path
         self.registry = registry
+        self.cursor_store = cursor_store
         self.deduper = deduper or NewsDeduper(config.dedup_similarity)
         self.hub = hub
         self._clock = clock or utc_now
@@ -104,15 +114,39 @@ class WatchlistNewsSyncService:
 
         self.primary = primary if isinstance(primary, SymbolNewsProvider) else None
         self.supplement = supplement if isinstance(supplement, SymbolNewsProvider) else None
+        self.flash = flash
+        self.extra_providers = {
+            role: provider for role, provider in (extra_providers or {}).items()
+            if isinstance(provider, SymbolNewsProvider)
+        }
+        self._extra_rotation: dict[str, int] = {}
         self._symbols = _normalize_symbols(watchlist_symbols)
         self._rotation_index = 0
         self._coverage_last_checked: dict[str, datetime] = {}
         self._coverage_last_attempted: dict[str, datetime] = {}
-        self._coverage_errors: list[Exception] = []
         self._startup_backfill_pending = True
         self._primary_synced_until: datetime | None = None
-        self._coverage_queries: list[dict] = []
+        self._cursor_attempt: dict[tuple[str, str], datetime] = {}
+        self._cursor_success: dict[tuple[str, str], datetime] = {}
+        if cursor_store is not None:
+            cursor_store.initialize()
+            for key, (attempt, success) in cursor_store.snapshot().items():
+                if attempt is not None:
+                    self._cursor_attempt[key] = attempt
+                if success is not None:
+                    self._cursor_success[key] = success
+                if attempt is not None and key[0] == ROLE_NEWS_SUPPLEMENT:
+                    self._coverage_last_attempted[key[1]] = attempt
+            self._primary_synced_until = self._cursor_success.get((ROLE_NEWS_PRIMARY, "*"))
+            self._startup_backfill_pending = self._primary_synced_until is None
 
+        self.recovery_started_at = self._clock()
+        self._startup_peek_done: set[tuple[str, str]] = set()
+        self._recovery_tasks: dict[str, asyncio.Task] = {}
+        self._recovery_pending: dict[str, dict] = {}
+        self._recovery_retry_at: dict[str, float] = {}
+        self._recovery_failures: dict[str, int] = {}
+        self.recovery_coverage_gaps: dict[tuple, dict] = {}
         self._priority_symbols: list[str] = []
         self._priority_last: dict[str, datetime] = {}
         self._priority_skipped = 0
@@ -120,6 +154,9 @@ class WatchlistNewsSyncService:
         self._wake = asyncio.Event()
         self._stop = asyncio.Event()
         self._task: asyncio.Task | None = None
+        self._moomoo_task: asyncio.Task | None = None
+        self._moomoo_wake = asyncio.Event()
+        self._moomoo_priority: list[str] = []
         self._sync_lock = asyncio.Lock()
 
         self._failures: dict[str, int] = {}
@@ -135,7 +172,7 @@ class WatchlistNewsSyncService:
     @property
     def enabled(self) -> bool:
         return bool(self.config.watchlist_sync_enabled) and (
-            self.primary is not None or self.supplement is not None
+            self.primary is not None or self.supplement is not None or self.flash is not None or bool(self.extra_providers)
         )
 
     async def start(self) -> None:
@@ -148,6 +185,9 @@ class WatchlistNewsSyncService:
             )
             return
         self._stop.clear()
+        moomoo = self.extra_providers.get(ROLE_NEWS_MOOMOO)
+        if moomoo is not None and moomoo is not self.primary and moomoo is not self.supplement:
+            self._moomoo_task = asyncio.create_task(self._run_moomoo(),name='watchlist-news-moomoo')
         self._task = asyncio.create_task(self._run(), name="watchlist-news-sync")
         logger.info(
             "watchlist news sync started (mode=%s primary=%s supplement=%s symbols=%s)",
@@ -160,6 +200,7 @@ class WatchlistNewsSyncService:
     async def stop(self) -> None:
         self._stop.set()
         self._wake.set()
+        self._moomoo_wake.set()
         if self._task is not None:
             self._task.cancel()
             try:
@@ -167,7 +208,16 @@ class WatchlistNewsSyncService:
             except (asyncio.CancelledError, Exception):
                 pass
             self._task = None
-        for provider in (self.primary, self.supplement):
+        if self._moomoo_task is not None:
+            self._moomoo_task.cancel()
+            await asyncio.gather(self._moomoo_task,return_exceptions=True)
+            self._moomoo_task = None
+        recovery = list(self._recovery_tasks.values())
+        for task in recovery:
+            task.cancel()
+        await asyncio.gather(*recovery, return_exceptions=True)
+        self._recovery_tasks.clear()
+        for provider in (self.primary, self.supplement, *self.extra_providers.values()):
             if provider is None:
                 continue
             try:
@@ -183,6 +233,27 @@ class WatchlistNewsSyncService:
         self._symbols = _normalize_symbols(symbols)
 
     # ---------- 主循环 ----------
+
+    async def _run_moomoo(self):
+        provider = self.extra_providers[ROLE_NEWS_MOOMOO]
+        while not self._stop.is_set():
+            started = self._monotonic()
+            scope = self._moomoo_priority or self._extra_symbols(ROLE_NEWS_MOOMOO,self._symbols)
+            self._moomoo_priority = []
+            self._moomoo_wake.clear()
+            try:
+                outcome = await self._sync_role(role=ROLE_NEWS_MOOMOO,provider=provider,symbols=scope,forced=False)
+                if outcome['written']:
+                    self.written_total += outcome['written']
+                    self._broadcast(outcome['written'])
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning('Moomoo round isolated: %s',type(exc).__name__)
+            try:
+                await asyncio.wait_for(self._moomoo_wake.wait(),timeout=max(1,self._next_interval()-(self._monotonic()-started)))
+            except asyncio.TimeoutError:
+                pass
 
     async def _run(self) -> None:
         # 启动即做一轮（不等待第一个周期），失败只记录状态
@@ -229,6 +300,14 @@ class WatchlistNewsSyncService:
             primary_interval = min(primary_interval, supplement_interval)
         return self._jitter(primary_interval)
 
+    def next_interval_seconds(self) -> float:
+        """Public scheduler contract for headless callers.
+
+        A caller may scan its local DB more frequently, but it must not turn the
+        alert scan interval into the Provider polling interval.
+        """
+        return self._next_interval()
+
     def _session(self) -> str:
         try:
             return str(self.session_resolver() or "UNKNOWN")
@@ -243,6 +322,13 @@ class WatchlistNewsSyncService:
         factor = 1.0 + (self._random() * 2.0 - 1.0) * ratio
         return max(1.0, seconds * factor)
 
+    def _per_symbol_timeout(self, role: str) -> float:
+        if role == ROLE_NEWS_SEC:
+            return max(60.0, self.provider_timeout_seconds * 8)
+        if role == ROLE_NEWS_MOOMOO:
+            return max(40.0, self.provider_timeout_seconds * 5)
+        return self.provider_timeout_seconds
+
     # ---------- 一轮同步 ----------
 
     async def sync_once(
@@ -255,6 +341,7 @@ class WatchlistNewsSyncService:
         result: dict = {
             "primary": None,
             "supplement": None,
+            "extra": {},
             "written": 0,
             "fetched": 0,
             "skipped_duplicates": 0,
@@ -265,27 +352,33 @@ class WatchlistNewsSyncService:
         async with self._sync_lock:
             self.rounds += 1
             self.last_round_at_utc = self._clock()
+            selected = symbols if force_symbols else self._fair_coverage_symbols(symbols)
+            jobs = []
             if self.primary is not None:
-                result["primary"] = await self._sync_role(
-                    role=ROLE_NEWS_PRIMARY,
-                    provider=self.primary,
-                    symbols=symbols,
-                    forced=forced,
-                )
+                jobs.append((ROLE_NEWS_PRIMARY,self.primary,symbols))
             if self.supplement is not None:
-                selected = (
-                    symbols
-                    if force_symbols
-                    else self._fair_coverage_symbols(symbols)
-                )
-                result["supplement"] = await self._sync_role(
-                    role=ROLE_NEWS_SUPPLEMENT,
-                    provider=self.supplement,
-                    symbols=selected,
-                    forced=forced,
-                )
-            for key in ("primary", "supplement"):
-                outcome = result[key]
+                jobs.append((ROLE_NEWS_SUPPLEMENT,self.supplement,selected))
+            if self.flash is not None:
+                jobs.append((ROLE_FLASH,self.flash,['*']))
+            autonomous = self._moomoo_task is not None and not self._moomoo_task.done()
+            jobs.extend((role,provider,symbols if force_symbols else self._extra_symbols(role,symbols))
+                        for role,provider in self.extra_providers.items()
+                        if not (role == ROLE_NEWS_MOOMOO and autonomous))
+            by_provider = {}
+            for role,provider,scope in jobs:
+                by_provider.setdefault(id(provider),[]).append((role,provider,scope))
+            outcomes = {}
+            async def sync_provider(group):
+                for role,provider,scope in group:
+                    outcomes[role] = await self._sync_role(role=role,provider=provider,symbols=scope,forced=forced)
+            # Independent contexts begin immediately; shared contexts stay serial.
+            async with asyncio.TaskGroup() as group:
+                for provider_jobs in by_provider.values():
+                    group.create_task(sync_provider(provider_jobs))
+            result['primary'] = outcomes.pop(ROLE_NEWS_PRIMARY,None)
+            result['supplement'] = outcomes.pop(ROLE_NEWS_SUPPLEMENT,None)
+            result['extra'] = outcomes
+            for outcome in (result["primary"], result["supplement"], *result["extra"].values()):
                 if outcome:
                     result["written"] += outcome["written"]
                     result["fetched"] += outcome["fetched"]
@@ -321,14 +414,28 @@ class WatchlistNewsSyncService:
                     "fetched": 0, "skipped_duplicates": 0}
 
         self.registry.mark_attempt(role, provider=provider.name)
+        attempt_started = self._monotonic()
         until = self._clock()
-        self._coverage_queries = []
-        self._coverage_errors = []
+        coverage_queries: list[dict] = []
+        coverage_errors: list[Exception] = []
         try:
+            primary_batches = (
+                math.ceil(
+                    len(symbols)
+                    / max(1, int(self.config.alpaca_symbols_per_request))
+                )
+                if role == ROLE_NEWS_PRIMARY
+                else 1
+            )
+            per_symbol_timeout = self._per_symbol_timeout(role)
             items = await asyncio.wait_for(
-                self._fetch(role, provider, symbols, until),
-                timeout=max(1.0, self.provider_timeout_seconds * (
-                    len(symbols) + 1 if role == ROLE_NEWS_SUPPLEMENT else 1 + self.config.alpaca_max_pages
+                self._fetch(role, provider, symbols, until, coverage_queries=coverage_queries, coverage_errors=coverage_errors),
+                timeout=max(1.0, per_symbol_timeout * (
+                    len(symbols) + 1
+                    if role != ROLE_NEWS_PRIMARY
+                    else primary_batches * (1 + self.config.alpaca_max_pages) * (
+                        9 if self.cursor_store is not None else 1
+                    )
                 )),
             )
         except asyncio.TimeoutError:
@@ -357,14 +464,20 @@ class WatchlistNewsSyncService:
             )
             return {"role": role, "provider": provider.name, "status": "error", "written": 0,
                     "fetched": 0, "skipped_duplicates": 0}
+        finally:
+            entry = self.registry.entry(role)
+            if entry is not None:
+                entry.latency_ms = max(0.0, (self._monotonic() - attempt_started) * 1000)
+                if role == ROLE_FLASH and getattr(provider, 'last_attempt_at_utc', None) is not None:
+                    entry.last_attempt_at_utc = provider.last_attempt_at_utc
 
-        unique = [cluster.representative for cluster in self.deduper.cluster(items)]
-        written, skipped, written_items = self._persist(
-            unique, since=until - timedelta(days=3)
-        )
-        for query in self._coverage_queries:
+        written, skipped, written_items = self._store_fetched(items, until)
+        for query in coverage_queries:
             symbol = query["symbol"]
-            if query["checked_at_utc"] is not None:
+            if (
+                query.get("role") == ROLE_NEWS_SUPPLEMENT
+                and query["checked_at_utc"] is not None
+            ):
                 self._coverage_last_checked[symbol] = query["checked_at_utc"]
             stored = sum(symbol in item.related_symbols for item in written_items) if query["checked_at_utc"] else 0
             logger.info(
@@ -378,89 +491,412 @@ class WatchlistNewsSyncService:
                     "stored_items": stored,
                 },
             )
-        if self._coverage_errors:
-            failure = self._coverage_errors[0]
+            if self.cursor_store is not None and role != ROLE_NEWS_PRIMARY:
+                recent_only = query.get("recent_only", False)
+                success_until = (
+                    query["window_until"]
+                    if query["checked_at_utc"] is not None and not query["limit_reached"]
+                    else None
+                )
+                self.cursor_store.record(
+                    role, symbol,
+                    attempted_at=datetime.fromisoformat(query["started_at_utc"]),
+                    successful_until=None if recent_only else success_until,
+                )
+                attempted = datetime.fromisoformat(query["started_at_utc"])
+                self._cursor_attempt[(role, symbol)] = attempted
+                if recent_only:
+                    self.cursor_store.record(role + ":recent", symbol, attempted_at=attempted, successful_until=success_until)
+                    self._cursor_attempt[(role + ":recent", symbol)] = attempted
+                    if success_until is not None:
+                        self._cursor_success[(role + ":recent", symbol)] = success_until
+                elif success_until is not None:
+                    self._cursor_success[(role, symbol)] = success_until
+        capped = self.cursor_store is not None and any(
+            query["limit_reached"] for query in coverage_queries
+        )
+        catching_up = self.cursor_store is not None and any(
+            query["window_until"] < until or query.get("recent_only", False) for query in coverage_queries
+        )
+        if self.cursor_store is not None and role == ROLE_NEWS_PRIMARY:
+            recent_success = until if (coverage_queries and not coverage_errors and not capped
+                and {q['symbol'] for q in coverage_queries} >= set(self._symbols)) else None
+            self.cursor_store.record(role + ":recent", "*", attempted_at=until, successful_until=recent_success)
+            self._cursor_attempt[(role + ":recent", "*")] = until
+            if recent_success is not None:
+                self._cursor_success[(role + ":recent", "*")] = recent_success
+            primary_scope=[q for q in coverage_queries if not q.get('recent_only',False)]
+            successful_until = (
+                min(query["window_until"] for query in primary_scope)
+                if primary_scope and not coverage_errors and not any(q['limit_reached'] for q in primary_scope)
+                and {q['symbol'] for q in primary_scope} >= set(self._symbols)
+                else None
+            )
+            self.cursor_store.record(
+                role, "*", attempted_at=until, successful_until=successful_until,
+            )
+            if successful_until is not None:
+                self._cursor_success[(role, "*")] = successful_until
+        if coverage_errors:
+            failure = coverage_errors[0]
             reason = getattr(failure, "reason_code", None) or "provider_error"
-            self._record_failure(role, reason_code=reason, error=f"{provider.name} 单股查询失败 ({type(failure).__name__})")
+            # ProviderError's message is redacted at the HTTP boundary. Keep
+            # its transport/status diagnosis instead of discarding the cause.
+            detail = str(failure) if provider.name in {'alpaca','finnhub'} and isinstance(failure, ProviderError) else type(failure).__name__
+            self._record_failure(role, reason_code=reason, error=f"{provider.name} 单股查询失败 ({type(failure).__name__}): {detail}")
             return {"role": role, "provider": provider.name, "status": "error",
                     "written": written, "fetched": len(items), "skipped_duplicates": skipped}
         self._failures[role] = 0
         if role == ROLE_NEWS_PRIMARY and set(symbols) >= set(self._symbols):
             self._startup_backfill_pending = False
-            self._primary_synced_until = until
+            if not capped:
+                self._primary_synced_until = min(
+                    query["window_until"] for query in coverage_queries
+                )
         self._next_retry_at.pop(role, None)
         self.registry.mark_success(
             role,
-            limited=False,
+            limited=capped or catching_up,
+            status="degraded" if capped or catching_up else "ok",
             counters={
                 "fetched": len(items),
                 "written": written,
                 "deduped": skipped,
             },
         )
+        if role == ROLE_FLASH and getattr(provider, 'last_fetched_at_utc', None) is not None:
+            self.registry.entry(role).last_success_at_utc = provider.last_fetched_at_utc
         return {
             "role": role,
             "provider": provider.name,
-            "status": "ok",
+            "status": "limited" if capped else "backfill" if catching_up else "ok",
             "written": written,
             "fetched": len(items),
             "skipped_duplicates": skipped,
         }
 
-    async def _fetch(self, role: str, provider, symbols: list[str], until: datetime) -> list[NewsItem]:
+    def _store_fetched(self, items, until):
+        clusters = self.deduper.cluster(items)
+        unique = [cluster.representative for cluster in clusters]
+        written, skipped, written_items = self._persist(
+            unique, since=until - timedelta(days=3)
+        )
+        if clusters:
+            canonical_rows = list_news_identity_matches(self.db_path, unique)
+            canonical_by_id = {row["id"]: row["id"] for row in canonical_rows}
+            canonical_by_url = {
+                canon: row["id"] for row in canonical_rows
+                if row.get("url") and (canon := canonical_url(row["url"]))
+            }
+            members = []
+            for cluster in clusters:
+                representative = cluster.representative
+                canonical_id = canonical_by_id.get(representative.id)
+                if canonical_id is None:
+                    canonical_id = canonical_by_url.get(canonical_url(representative.url))
+                if canonical_id:
+                    members.extend(
+                        (member, canonical_id) for member in cluster.members
+                        if member.id != representative.id
+                    )
+            record_news_observations(self.db_path, members)
+        return written, skipped, written_items
+
+    async def _fetch(self, role: str, provider, symbols: list[str], until: datetime, *, coverage_queries: list[dict] | None = None, coverage_errors: list[Exception] | None = None) -> list[NewsItem]:
+        coverage_queries = [] if coverage_queries is None else coverage_queries
+        coverage_errors = [] if coverage_errors is None else coverage_errors
+        if role == ROLE_FLASH:
+            since = until - timedelta(minutes=int(self.config.lookback_minutes))
+            prior = self._cursor_success.get((role + ':recent', '*'), since)
+            rows = await provider.latest(since_minutes=int(self.config.lookback_minutes))
+            checked = getattr(provider, 'last_fetched_at_utc', None) or self._clock()
+            earliest = min((n.published_at_utc for n in rows), default=until)
+            if earliest > prior:
+                self._recovery_gap(role, ['*'], prior, earliest, 'public_visible_page_history_not_covered')
+            coverage_queries.append(dict(role=role, provider=provider.name, symbol='*',
+                started_at_utc=until.isoformat(timespec='seconds'), checked_at_utc=checked,
+                returned_items=len(rows), recent_only=True, window_until=checked, limit_reached=False))
+            return [n.model_copy(update={'provider_metadata': {**n.provider_metadata,
+                'mnr_collection_mode': 'startup_catchup' if n.published_at_utc < self.recovery_started_at else 'current',
+                'mnr_recovery_started_at': self.recovery_started_at.isoformat(),
+                'source_coverage': 'public_visible_page_only'}}) for n in rows]
         if role == ROLE_NEWS_PRIMARY:
-            # 主源：多 symbol 单请求（按 alpaca_symbols_per_request 分批）
-            use_symbols = symbols[: max(1, int(self.config.alpaca_symbols_per_request))]
+            # 主源：按 provider 单次 symbol 上限遍历全部启用 ticker；不能只取列表头部。
+            use_symbols = list(symbols)
             startup_backfill = self._startup_backfill_pending
-            if startup_backfill:
+            if self.cursor_store is not None:
+                since, window_until = self._recovery_window(role, "*", until)
+            elif startup_backfill:
                 since = until - timedelta(hours=int(self.config.news_coverage_window_hours))
+                window_until = until
             else:
                 since = max(
                     until - timedelta(hours=int(self.config.news_coverage_window_hours)),
                     self._primary_synced_until - timedelta(minutes=int(self.config.sync_overlap_minutes)),
                 )
+                window_until = until
             max_items = max(
                 1, int(self.config.alpaca_page_limit) * int(self.config.alpaca_max_pages)
             )
+            batch_size = max(1, int(self.config.alpaca_symbols_per_request))
+            merged: dict[str, NewsItem] = {}
+            history_batches = []
+            def retain(rows, historical):
+                for row in rows:
+                    annotated = self._recovery_item(row,role,historical)
+                    if annotated.id not in merged:
+                        merged[annotated.id] = annotated
+                    else:
+                        merged[annotated.id] = merge_news_relations(merged[annotated.id],annotated)
+            for start in range(0, len(use_symbols), batch_size):
+                batch = use_symbols[start : start + batch_size]
+                started = self._clock()
+                batch_until = until
+                recent_key=(role+":recent","*")
+                peek_days=(self.config.recovery_max_lookback_days if recent_key not in self._startup_peek_done
+                           else self.config.news_coverage_window_hours/24)
+                current_since=max(since,until-timedelta(days=peek_days))
+                try:
+                    batch_rows = await provider.fetch_symbols(
+                        batch,
+                        since=current_since,
+                        until=batch_until,
+                        max_items=max_items,
+                    )
+                    retain(batch_rows,False)
+                    if self.cursor_store is not None and (window_until<until or len(batch_rows)>=max_items or getattr(batch_rows,"truncated",False)):
+                        history_batches.append(batch)
+                    checked_at = self._clock()
+                except Exception as exc:
+                    coverage_errors.append(exc)
+                    batch_rows, checked_at = [], None
+                for symbol in batch:
+                    coverage_queries.append(
+                        {
+                            "role": role,
+                            "provider": provider.name,
+                            "symbol": symbol,
+                            "started_at_utc": started.isoformat(timespec="seconds"),
+                            "checked_at_utc": checked_at,
+                            "returned_items": sum(
+                                symbol in item.related_symbols for item in batch_rows
+                            ),
+                            "window_until": batch_until,
+                            "limit_reached": checked_at is not None and (len(batch_rows) >= max_items or getattr(batch_rows,"truncated",False)),
+                            "recent_only": window_until<until or (checked_at is not None and (len(batch_rows)>=max_items or getattr(batch_rows,"truncated",False))),
+                        }
+                    )
+            if not coverage_errors and set(use_symbols) >= set(self._symbols):
+                self._startup_peek_done.add((role+":recent","*"))
+            if not coverage_errors and history_batches:
+                self._start_recovery(role, provider,
+                    [(use_symbols[start:start+batch_size],since,window_until)
+                     for start in range(0,len(use_symbols),batch_size)], max_items)
+            return list(merged.values())
         else:
             # 补充源：公平队列选中的 symbol 逐个串行查询，每 ticker 独立 budget。
             use_symbols = list(symbols)
-            since = until - timedelta(hours=int(self.config.news_coverage_window_hours))
-            max_items = int(self.config.finnhub_max_items_per_symbol)
+            max_items = int(
+                self.config.moomoo_max_items_per_query if role == ROLE_NEWS_MOOMOO
+                else self.config.sec_max_items_per_symbol if role == ROLE_NEWS_SEC
+                else self.config.finnhub_max_items_per_symbol
+            )
             merged: dict[str, NewsItem] = {}
             for symbol in use_symbols:
+                if self.cursor_store is not None:
+                    since, window_until = self._recovery_window(role, symbol, until)
+                else:
+                    since = until - timedelta(hours=int(self.config.news_coverage_window_hours))
+                    window_until = until
+                recent_only = False
+                historical_since,historical_until=since,window_until
+                if self.cursor_store is not None and role == ROLE_NEWS_MOOMOO:
+                    # Search has no time-range pagination. Fetch newest available
+                    # results once, retaining the bounded offline window locally.
+                    earliest = until-timedelta(days=self.config.recovery_max_lookback_days)
+                    cursor = self._cursor_success.get((role,symbol))
+                    since = max(earliest,cursor-timedelta(minutes=int(self.config.sync_overlap_minutes))) if cursor else earliest
+                    window_until = until
+                    recent_only = True
+                    self._recovery_gap(role,[symbol],since,until,'keyword_search_not_complete_history')
+                if self.cursor_store is not None and role in {ROLE_NEWS_SUPPLEMENT,ROLE_NEWS_SEC}:
+                    cursor = self._cursor_success.get((role, symbol))
+                    behind = ((cursor is None and (role,symbol) in self._cursor_attempt)
+                              or (cursor is not None and until - cursor > timedelta(hours=1)))
+                    last_recent = self._cursor_attempt.get((role + ":recent", symbol))
+                    last_any = self._cursor_attempt.get((role, symbol))
+                    if behind:
+                        historical_since,historical_until=since,window_until
+                        recent_cursor=self._cursor_success.get((role+":recent",symbol))
+                        earliest=until-timedelta(days=(self.config.recovery_max_lookback_days
+                            if (role,symbol) not in self._startup_peek_done else self.config.news_coverage_window_hours/24))
+                        if (role,symbol) not in self._startup_peek_done:
+                            recent_cursor = None
+                        since=max(earliest,recent_cursor-timedelta(minutes=int(self.config.sync_overlap_minutes))) if recent_cursor else earliest
+                        window_until=until;recent_only=True
                 started = self._clock()
                 self._coverage_last_attempted[symbol] = started
                 try:
                     rows = await asyncio.wait_for(
-                        provider.fetch_symbols([symbol], since=since, until=until, max_items=max_items),
-                        timeout=max(1.0, self.provider_timeout_seconds),
+                        provider.fetch_symbols([symbol], since=since, until=window_until, max_items=max_items),
+                        timeout=max(1.0, self._per_symbol_timeout(role)),
                     )
                     checked_at = self._clock()
+                    self._startup_peek_done.add((role,symbol))
                 except Exception as exc:
-                    self._coverage_errors.append(exc)
+                    coverage_errors.append(exc)
                     rows, checked_at = [], None
-                self._coverage_queries.append(
+                if (self.cursor_store is not None and role in {ROLE_NEWS_SUPPLEMENT,ROLE_NEWS_SEC}
+                        and checked_at is not None and (recent_only or len(rows)>=max_items)):
+                    recent_only = True
+                    self._start_recovery(role,provider,[([symbol],historical_since,historical_until)],max_items)
+                coverage_queries.append(
                     {
+                        "role": role,
                         "provider": provider.name,
                         "symbol": symbol,
                         "started_at_utc": started.isoformat(timespec="seconds"),
                         "checked_at_utc": checked_at,
                         "returned_items": len(rows),
+                        "recent_only": recent_only,
+                        "window_until": window_until,
+                        "limit_reached": checked_at is not None and len(rows) >= max_items,
                     }
                 )
                 for item in rows:
+                    item=self._recovery_item(item,role,False)
                     existing = merged.get(item.id)
                     merged[item.id] = (
                         merge_news_relations(existing, item)
                         if existing is not None
                         else item
                     )
+                if checked_at is None and role in {ROLE_NEWS_SEC, ROLE_NEWS_MOOMOO}:
+                    break
             return list(merged.values())
-        rows = await provider.fetch_symbols(
-            use_symbols, since=since, until=until, max_items=max_items
-        )
-        return rows
+        raise AssertionError("unreachable news provider role")
+
+    def _recovery_item(self, item, role, historical):
+        keys = ["*"] if role == ROLE_NEWS_PRIMARY else item.related_symbols
+        cursors = [self._cursor_success[(role, key)] for key in keys if (role, key) in self._cursor_success]
+        offline_since = min(cursors) if cursors else None
+        moment = item.source_updated_at_utc or item.published_at_utc
+        catchup = historical or (offline_since is not None and offline_since < moment < self.recovery_started_at)
+        metadata = dict(item.provider_metadata)
+        metadata.update(mnr_collection_mode="startup_catchup" if catchup else "current",
+                        mnr_recovery_started_at=self.recovery_started_at.isoformat())
+        if offline_since is not None:
+            metadata["mnr_offline_since"] = offline_since.isoformat()
+        return item.model_copy(update={"provider_metadata": metadata})
+
+    def _recovery_gap(self, role, symbols, since, until, reason):
+        key = (role, tuple(symbols), reason)
+        self.recovery_coverage_gaps[key] = dict(role=role, symbols=symbols,
+            since=since.isoformat(), until=until.isoformat(), reason=reason,
+            observed_at=self._clock().isoformat())
+        logger.warning("news_recovery_gap %s", self.recovery_coverage_gaps[key])
+
+    def _start_recovery(self, role, provider, windows, max_items):
+        if self.cursor_store is None or self._stop.is_set():
+            return
+        pending = self._recovery_pending.setdefault(role, {})
+        for symbols, since, until in windows:
+            pending[tuple(symbols)] = (symbols, since, until)
+        task = self._recovery_tasks.get(role)
+        if task is not None and not task.done():
+            return
+        if self._recovery_retry_at.get(role, 0) > self._monotonic():
+            return
+        # Freeze a bounded generation. Newly scheduled work waits for the next poll.
+        jobs = list(pending.values())
+        pending.clear()
+        self._recovery_tasks[role] = asyncio.create_task(
+            self._recover_history(role, provider, jobs, max_items), name="news-recovery-" + role)
+
+    async def _recover_history(self, role, provider, jobs, max_items):
+        primary = role == ROLE_NEWS_PRIMARY
+        prefix = "alpaca" if primary else "finnhub"
+        quota = max(1, int(getattr(self.config, prefix + "_requests_per_window")))
+        pages = int(self.config.alpaca_max_pages) if primary else 1
+        spacing = float(getattr(self.config, prefix + "_window_seconds")) * pages / max(1, quota // 4)
+        ends = []
+        complete = True
+        try:
+            for symbols, since, end in jobs:
+                earliest = self._clock() - timedelta(days=self.config.recovery_max_lookback_days)
+                if since < earliest:
+                    self._recovery_gap(role,symbols,since,earliest,"outside_bounded_lookback_not_covered")
+                    since = earliest
+                    if since >= end:
+                        complete = False
+                        continue
+                cursor = since
+                queried_until = end
+                covered = None
+                for _ in range(8 if primary else 4):
+                    await self._sleeper(spacing)
+                    attempted = self._clock()
+                    self.cursor_store.record(role, "*" if primary else symbols[0], attempted_at=attempted)
+                    rows = await asyncio.wait_for(provider.fetch_symbols(symbols,since=cursor,
+                        until=queried_until,max_items=max_items), timeout=max(1,self._per_symbol_timeout(role)))
+                    self._store_fetched([self._recovery_item(row,role,True) for row in rows],attempted)
+                    if len(rows) >= max_items or getattr(rows,"truncated",False):
+                        if queried_until-cursor <= timedelta(minutes=1):
+                            self._recovery_gap(role,symbols,cursor,queried_until,"provider_page_cap")
+                            break
+                        queried_until = cursor + (queried_until-cursor)/2
+                        continue
+                    # Empty is query coverage, not evidence that no event occurred.
+                    self._recovery_gap(role,symbols,cursor,queried_until,
+                        "provider_returned_no_items_coverage_not_guaranteed" if not rows else "provider_scope_only")
+                    covered = queried_until
+                    break
+                if covered is None:
+                    complete = False
+                    self._recovery_gap(role,symbols,cursor,queried_until,"request_budget_or_page_cap")
+                elif primary:
+                    ends.append(covered)
+                else:
+                    cursor_role = self._coverage_cursor_role(role,symbols[0])
+                    self.cursor_store.record(cursor_role,symbols[0],attempted_at=self._clock(),successful_until=covered)
+                    self._cursor_success[(cursor_role,symbols[0])] = max(covered,self._cursor_success.get((cursor_role,symbols[0]),covered))
+            if (primary and complete and len(ends) == len(jobs) and ends
+                    and {symbol for symbols,_,_ in jobs for symbol in symbols} >= set(self._symbols)):
+                covered = min(ends)
+                cursor_role = self._coverage_cursor_role(role,"*")
+                self.cursor_store.record(cursor_role,"*",attempted_at=self._clock(),successful_until=covered)
+                self._cursor_success[(cursor_role,"*")] = max(covered,self._cursor_success.get((cursor_role,"*"),covered))
+            self._recovery_failures[role] = 0
+            self._recovery_retry_at.pop(role,None)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            failures = self._recovery_failures.get(role,0)+1
+            self._recovery_failures[role] = failures
+            self._recovery_retry_at[role] = self._monotonic()+min(self.config.retry_max_seconds,
+                self.config.retry_base_seconds*2**min(failures-1,10))
+            self._recovery_gap(role,symbols,cursor,queried_until,"recovery_failed_"+type(exc).__name__)
+
+    def _coverage_cursor_role(self, role, symbol):
+        original = self._cursor_success.get((role,symbol))
+        earliest = self._clock()-timedelta(days=self.config.recovery_max_lookback_days)
+        return role+":bounded" if original is not None and original < earliest else role
+
+    def _recovery_window(self, role: str, symbol: str, until: datetime) -> tuple[datetime, datetime]:
+        window = timedelta(hours=int(self.config.news_coverage_window_hours))
+        cursor = self._cursor_success.get((role, symbol))
+        if cursor is None:
+            return until - window, until
+        earliest = until-timedelta(days=self.config.recovery_max_lookback_days)
+        if cursor < earliest:
+            self._recovery_gap(role,[symbol],cursor,earliest,"outside_bounded_lookback_not_covered")
+            bounded = self._cursor_success.get((role+":bounded",symbol),earliest)
+            since = max(earliest,bounded-timedelta(minutes=int(self.config.sync_overlap_minutes)))
+        else:
+            since = cursor - timedelta(minutes=int(self.config.sync_overlap_minutes))
+        if since > until:
+            return until - window, until
+        return since, min(until, since + window)
 
     def _rotated_symbols(self, symbols: list[str]) -> list[str]:
         if not symbols:
@@ -472,6 +908,19 @@ class WatchlistNewsSyncService:
         picked = [symbols[(start + i) % len(symbols)] for i in range(size)]
         self._rotation_index = (start + size) % len(symbols)
         return picked
+
+    def _extra_symbols(self, role: str, symbols: list[str]) -> list[str]:
+        if not symbols:
+            return []
+        size = int(
+            self.config.moomoo_symbols_per_round if role == ROLE_NEWS_MOOMOO
+            else self.config.sec_symbols_per_round
+        )
+        start = self._extra_rotation.get(role, 0) % len(symbols)
+        selected = [symbols[(start + index) % len(symbols)]
+                    for index in range(min(size, len(symbols)))]
+        self._extra_rotation[role] = (start + len(selected)) % len(symbols)
+        return selected
 
     def _fair_coverage_symbols(self, symbols: list[str]) -> list[str]:
         """按未检查/最旧/零覆盖/稳定顺序选取，不让列表头部永久占用机会。"""
@@ -511,23 +960,44 @@ class WatchlistNewsSyncService:
             item.id: item for item in list_news_items_by_ids(self.db_path, list(existing_ids))
         }
         to_write: dict[str, NewsItem] = {}
+        duplicate_observations: list[tuple[NewsItem, str]] = []
         skipped = 0
         for item in items:
             if item.id in existing_ids:
                 current = full_existing.get(item.id)
                 merged = merge_news_relations(current, item) if current is not None else item
-                if current is not None and merged.related_symbols == current.related_symbols:
+                content_changed = (
+                    current is not None
+                    and item.content_version() != current.content_version()
+                )
+                candidate = (
+                    item.model_copy(update={
+                        "related_symbols": merged.related_symbols,
+                        "query_symbols": merged.query_symbols,
+                    })
+                    if content_changed
+                    else merged
+                )
+                if (
+                    current is not None
+                    and candidate.related_symbols == current.related_symbols
+                    and candidate.query_symbols == current.query_symbols
+                    and not content_changed
+                ):
                     skipped += 1
                 else:
-                    to_write[merged.id] = merged
-                    full_existing[merged.id] = merged
+                    to_write[candidate.id] = candidate
+                    full_existing[candidate.id] = candidate
                 continue
             canon = canonical_url(item.url)
             duplicate_id = existing_urls.get(canon) if canon else None
             if duplicate_id:
+                duplicate_observations.append((item, duplicate_id))
                 current = full_existing.get(duplicate_id)
                 merged = merge_news_relations(current, item) if current is not None else None
-                if current is not None and merged is not None and merged.related_symbols != current.related_symbols:
+                if (current is not None and merged is not None and
+                    (merged.related_symbols != current.related_symbols or
+                     merged.query_symbols != current.query_symbols)):
                     to_write[merged.id] = merged
                     full_existing[merged.id] = merged
                 else:
@@ -540,17 +1010,25 @@ class WatchlistNewsSyncService:
                 existing_urls[canon] = item.id
         if to_write:
             upsert_news_items(self.db_path, list(to_write.values()))
+        record_news_observations(self.db_path, duplicate_observations)
         return len(to_write), skipped, list(to_write.values())
 
     def coverage_last_checked(self) -> dict[str, datetime]:
         return dict(self._coverage_last_checked)
 
     def _record_failure(self, role: str, *, reason_code: str, error: str) -> None:
+        if role == ROLE_FLASH and self.flash is not None:
+            attempt = getattr(self.flash, 'last_attempt_at_utc', None)
+            if attempt is not None and getattr(self, '_flash_failed_attempt', None) == attempt:
+                return
+            self._flash_failed_attempt = attempt
         self._failures[role] = self._failures.get(role, 0) + 1
         delay = min(
             float(self.config.retry_max_seconds),
             float(self.config.retry_base_seconds) * (2 ** (self._failures[role] - 1)),
         )
+        if role == ROLE_FLASH and self.flash is not None:
+            delay = max(float(self.config.alpaca_interval_seconds), float(getattr(self.flash, 'cache_ttl_seconds', 0)))
         self._next_retry_at[role] = self._monotonic() + self._jitter(delay)
         self.last_error = error
         self.registry.mark_failure(role, reason_code=reason_code, error=error)
@@ -582,6 +1060,9 @@ class WatchlistNewsSyncService:
                 self._priority_symbols.append(symbol)
             accepted.append(symbol)
         if accepted and self.enabled:
+            if self._moomoo_task is not None and not self._moomoo_task.done():
+                self._moomoo_priority = list(dict.fromkeys([*self._moomoo_priority,*accepted]))
+                self._moomoo_wake.set()
             self._wake.set()
             logger.info("priority news refresh requested (%s): %s", reason, accepted)
         return accepted

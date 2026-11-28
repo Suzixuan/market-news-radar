@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit, urlunsplit
+
 REASON_CREDENTIALS_MISSING = "credentials_missing"
 REASON_CREDENTIALS_INVALID = "credentials_invalid"
 REASON_RATE_LIMITED = "rate_limited"
@@ -61,5 +63,11 @@ def redact_url(url: str) -> str:
     """去掉 query/fragment 的 URL，用于日志与状态消息（绝不打印 token）。"""
     if not url:
         return ""
-    cut = url.split("#", 1)[0].split("?", 1)[0]
-    return cut
+    try:
+        parsed = urlsplit(url)
+        if not parsed.scheme or not parsed.hostname:
+            return "[redacted URL]"
+        host = parsed.netloc.rsplit("@", 1)[-1]
+        return urlunsplit((parsed.scheme, host, parsed.path, "", ""))
+    except ValueError:
+        return "[redacted URL]"

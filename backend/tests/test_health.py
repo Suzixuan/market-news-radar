@@ -14,7 +14,7 @@ def test_health_ok() -> None:
     body = response.json()
     assert body["status"] == "ok"
     assert body["app"] == "market-news-radar"
-    assert body["version"] == "0.11.0"
+    assert body["version"] == "0.12.0"
     # UTC ISO-8601（计划书 §25）
     assert body["time"].endswith("+00:00")
     # 只暴露白名单字段，避免环境变量/路径泄漏

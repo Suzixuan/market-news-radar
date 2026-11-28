@@ -166,7 +166,7 @@ class InvestigationService:
                 raise
             except Exception as exc:
                 self.connect_ok[role] = False
-                self.startup_errors[role] = str(exc)[:500]
+                self.startup_errors[role] = type(exc).__name__
                 logger.warning("provider %s connect 失败（降级启动）: %s", role, exc)
         self._task = asyncio.create_task(self._worker(), name="news-investigator")
 
@@ -226,7 +226,7 @@ class InvestigationService:
             return await self._investigate(move_event, broadcast_event=broadcast)
         except Exception as exc:
             # 失败也要收口：完成时间与 last_error 真实可见，不让调用方拿到静默状态
-            self.last_error = str(exc)[:500]
+            self.last_error = type(exc).__name__
             self._record_investigation_outcome(0)
             raise
 
@@ -241,7 +241,7 @@ class InvestigationService:
             try:
                 await self._investigate(task.move_event, broadcast_event=True)
             except Exception as exc:  # 单个任务失败不拖垮 worker
-                self.last_error = str(exc)[:500]
+                self.last_error = type(exc).__name__
                 self._record_investigation_outcome(0)
                 logger.warning("investigation task failed: %s", exc, exc_info=True)
             finally:
@@ -341,9 +341,9 @@ class InvestigationService:
             except NewsProviderError as exc:
                 # 显式降级（provider 可用但结果不可用）不得与真实故障混为一谈
                 if getattr(exc, "reason_code", None):
-                    search_degraded = search_degraded or str(exc)
+                    search_degraded = search_degraded or type(exc).__name__
                 else:
-                    search_error = search_error or str(exc)
+                    search_error = search_error or type(exc).__name__
             except Exception as exc:  # 未知异常按不可用隔离
                 search_error = search_error or f"search 失败: {exc}"
         statuses["search"] = self._search_status(
@@ -365,7 +365,7 @@ class InvestigationService:
                 for item in flash_items:
                     collected[item.id] = item
             except NewsProviderError as exc:
-                flash_error = str(exc)
+                flash_error = type(exc).__name__
             except Exception as exc:
                 flash_error = f"flash 失败: {exc}"
         statuses["flash"] = self._flash_status(flash_error)
@@ -390,9 +390,9 @@ class InvestigationService:
                         collected[item.id] = item
                 except NewsProviderError as exc:  # 失败隔离，不影响其余 provider/查询
                     if getattr(exc, "reason_code", None):
-                        search_degraded = search_degraded or str(exc)
+                        search_degraded = search_degraded or type(exc).__name__
                     else:
-                        search_error = search_error or str(exc)
+                        search_error = search_error or type(exc).__name__
                 except Exception as exc:
                     search_error = search_error or f"relation 查询失败: {exc}"
             statuses["search"] = self._search_status(

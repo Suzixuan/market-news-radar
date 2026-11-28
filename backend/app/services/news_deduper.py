@@ -97,6 +97,11 @@ class NewsDeduper:
             for idx, existing in enumerate(kept):
                 rep_a = existing.representative
                 rep_b = cluster.representative
+                # Date-only Search News has no body. Its similar translated
+                # rating/form titles cannot prove that two articles are one event.
+                if any(n.provider == 'moomoo' and not n.raw_text
+                       and n.provider_metadata.get('published_time_precision') == 'date' for n in (rep_a, rep_b)):
+                    continue
                 if rep_a.normalized_title and rep_b.normalized_title:
                     sim = self._similarity(rep_b.normalized_title, rep_a.normalized_title)
                     if sim > self.threshold:

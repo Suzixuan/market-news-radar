@@ -66,7 +66,11 @@ async def _cache_put(text: str, translated: str) -> None:
 @router.post("/translate/news-titles", response_model=TranslateTitlesOut)
 async def translate_news_titles(payload: TranslateTitlesIn, request: Request) -> TranslateTitlesOut:
     """将公开新闻标题翻译为简体中文；任何失败都不阻断原始新闻。"""
-    settings = request.app.state.settings
+    return await translate_texts(payload, request.app.state.settings)
+
+
+async def translate_texts(payload: TranslateTitlesIn, settings) -> TranslateTitlesOut:
+    """Shared bounded DeepL translation; display consumers retain original evidence."""
     api_key = (settings.deepl_api_key or "").strip()
     if not api_key:
         return TranslateTitlesOut(

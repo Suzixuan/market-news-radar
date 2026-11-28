@@ -74,7 +74,21 @@ def test_meta_and_migration_tables_exist(tmp_path) -> None:
         "catalyst_event_news",
         "catalyst_event_symbols",
     }.issubset(tables)
-    assert versions == [2, 3, 4, 5]
+    assert versions == [2, 3, 4, 5, 6]
+
+    conn = connect(db_path)
+    try:
+        news_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(news_items)").fetchall()
+        }
+    finally:
+        conn.close()
+    assert {
+        "source_updated_at_utc",
+        "provider_received_at_utc",
+        "persisted_at_utc",
+        "content_version",
+    }.issubset(news_columns)
 
 
 def test_migration_idempotent(tmp_path) -> None:
@@ -98,14 +112,14 @@ def test_migration_idempotent(tmp_path) -> None:
         }
     finally:
         conn.close()
-    assert versions == [2, 3, 4, 5]
+    assert versions == [2, 3, 4, 5, 6]
     assert all(value == 1 for value in counts.values())
 
 
 def test_read_write_roundtrip(tmp_path) -> None:
     db_path = tmp_path / "market.db"
     init_db(db_path)
-    assert read_meta(db_path, "schema_version") == "5"
+    assert read_meta(db_path, "schema_version") == "6"
     assert read_meta(db_path, "initialized_at") is not None
 
     conn = connect(db_path)

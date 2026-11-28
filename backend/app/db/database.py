@@ -16,7 +16,7 @@ from pathlib import Path
 from app.core.time import utc_now_iso
 from app.models.event import MoveEvent
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 
 _INIT_SQL = """
 CREATE TABLE IF NOT EXISTS app_meta (
@@ -167,6 +167,39 @@ CREATE INDEX IF NOT EXISTS idx_catalyst_event_symbols_symbol
 ALTER TABLE catalyst_event_symbols ADD COLUMN impact_change_pct REAL;
 ALTER TABLE catalyst_event_symbols ADD COLUMN impact_observed_at_utc TEXT;
 """,
+    # TG-R1：保留文章修订与分段时间；旧行保持 NULL，不猜历史时间。
+    6: """
+ALTER TABLE news_items ADD COLUMN source_updated_at_utc TEXT;
+ALTER TABLE news_items ADD COLUMN provider_received_at_utc TEXT;
+ALTER TABLE news_items ADD COLUMN persisted_at_utc TEXT;
+ALTER TABLE news_items ADD COLUMN content_version TEXT;
+""",
+    # Multi-source additive evidence; old news rows remain unchanged/NULL.
+    7: """
+ALTER TABLE news_items ADD COLUMN query_symbols TEXT;
+ALTER TABLE news_items ADD COLUMN company_name_evidence TEXT;
+ALTER TABLE news_items ADD COLUMN official_source INTEGER;
+ALTER TABLE news_items ADD COLUMN filing_type TEXT;
+ALTER TABLE news_items ADD COLUMN accession_number TEXT;
+ALTER TABLE news_items ADD COLUMN provider_metadata TEXT;
+CREATE TABLE IF NOT EXISTS news_observations (
+    article_id TEXT PRIMARY KEY,
+    canonical_news_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    provider_article_id TEXT,
+    original_url TEXT,
+    published_at_utc TEXT NOT NULL,
+    first_seen_at_utc TEXT NOT NULL,
+    provider_received_at_utc TEXT,
+    query_symbols TEXT NOT NULL DEFAULT '[]',
+    official_source INTEGER,
+    provider_metadata TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_news_observations_canonical
+    ON news_observations(canonical_news_id);
+CREATE INDEX IF NOT EXISTS idx_news_observations_provider
+    ON news_observations(provider, first_seen_at_utc);
+""",
 }
 
 
@@ -175,11 +208,24 @@ def ensure_db_dir(db_path: Path) -> None:
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
 
 
-def connect(db_path: Path) -> sqlite3.Connection:
-    """打开 SQLite 连接（自动创建父目录，按行返回结果）。"""
+def connect(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
+    """打开 SQLite 连接（自动创建父目录，按行返回结果）。
+
+    ``read_only=True``（TTE 只读输入用，additive）：
+    - 使用 ``file:<path>?mode=ro`` URI 并设置 ``PRAGMA query_only=ON``；
+    - **不**创建父目录、**不**创建数据库文件、**不**初始化/迁移；
+    - 路径不存在时由 SQLite 直接抛错（不会留下空库）。
+    默认 ``read_only=False`` 保持原有行为逐字节不变。
+    """
     db_path = Path(db_path)
+    if read_only:
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        return conn
     ensure_db_dir(db_path)
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -387,14 +433,26 @@ def upsert_news_items(db_path: Path, items: list[NewsItem]) -> int:
         return 0
     conn = connect(db_path)
     written = 0
+    persisted_now = utc_now_iso()
+    preserve_body = """(
+        excluded.provider = 'moomoo' AND (excluded.raw_text IS NULL OR trim(excluded.raw_text) = '')
+        AND news_items.source = excluded.source AND news_items.title = excluded.title
+        AND news_items.url = excluded.url
+        AND (excluded.source_updated_at_utc IS NULL
+             OR excluded.source_updated_at_utc IS news_items.source_updated_at_utc)
+        AND json_extract(news_items.provider_metadata, '$.mnr_content_probe.evidence_level') = 'full'
+    )"""
     try:
         for item in items:
             conn.execute(
-                """INSERT INTO news_items (
+                f"""INSERT INTO news_items (
                        id, provider, provider_id, source, title, normalized_title,
                        url, published_at_utc, source_time_raw, related_symbols,
-                       category, raw_text, fetched_at_utc
-                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                       category, raw_text, fetched_at_utc, source_updated_at_utc,
+                       provider_received_at_utc, persisted_at_utc, content_version,
+                       query_symbols,company_name_evidence,official_source,
+                       filing_type,accession_number,provider_metadata
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(id) DO UPDATE SET
                        source=excluded.source,
                        title=excluded.title,
@@ -402,8 +460,20 @@ def upsert_news_items(db_path: Path, items: list[NewsItem]) -> int:
                        url=excluded.url,
                        related_symbols=excluded.related_symbols,
                        category=excluded.category,
-                       raw_text=excluded.raw_text,
-                       fetched_at_utc=excluded.fetched_at_utc
+                       raw_text=CASE WHEN {preserve_body} THEN news_items.raw_text ELSE excluded.raw_text END,
+                       source_updated_at_utc=excluded.source_updated_at_utc,
+                       provider_received_at_utc=COALESCE(news_items.provider_received_at_utc, excluded.provider_received_at_utc),
+                       content_version=CASE WHEN {preserve_body} THEN news_items.content_version
+                                            ELSE excluded.content_version END,
+                       query_symbols=excluded.query_symbols,
+                       company_name_evidence=excluded.company_name_evidence,
+                       official_source=excluded.official_source,
+                       filing_type=excluded.filing_type,
+                       accession_number=excluded.accession_number,
+                       provider_metadata=CASE WHEN {preserve_body} THEN json_set(
+                           excluded.provider_metadata, '$.mnr_content_probe',
+                           json_extract(news_items.provider_metadata, '$.mnr_content_probe'))
+                           ELSE excluded.provider_metadata END
                 """,
                 (
                     item.id,
@@ -419,14 +489,193 @@ def upsert_news_items(db_path: Path, items: list[NewsItem]) -> int:
                     item.category,
                     item.raw_text,
                     item.fetched_at_utc.isoformat(timespec="seconds"),
+                    item.source_updated_at_utc.isoformat(timespec="seconds") if item.source_updated_at_utc else None,
+                    item.provider_received_at_utc.isoformat(timespec="seconds") if item.provider_received_at_utc else None,
+                    item.persisted_at_utc.isoformat(timespec="seconds") if item.persisted_at_utc else persisted_now,
+                    item.content_version(),
+                    json.dumps(item.query_symbols, ensure_ascii=False),
+                    item.company_name_evidence,
+                    int(item.official_source) if item.official_source is not None else None,
+                    item.filing_type,
+                    item.accession_number,
+                    json.dumps(item.provider_metadata, ensure_ascii=False, default=str),
                 ),
             )
+            _insert_news_observation(conn, item, canonical_news_id=item.id, seen_at=persisted_now)
             written += 1
         conn.commit()
     finally:
         conn.close()
     return written
 
+
+def save_verified_moomoo_body(db_path: Path, original: NewsItem, recovered: NewsItem) -> bool:
+    """Attach a same-page body only while the collected article version is current."""
+    probe = recovered.provider_metadata.get("mnr_content_probe", {})
+    if (
+        original.provider != "moomoo"
+        or original.id != recovered.id
+        or original.url != recovered.url
+        or original.title != recovered.title
+        or not recovered.raw_text
+        or probe.get("url") != original.url
+        or probe.get("evidence_level") != "full"
+        or probe.get("text_truncated")
+    ):
+        return False
+    conn = connect(db_path)
+    try:
+        cursor = conn.execute(
+            """UPDATE news_items
+               SET raw_text=?, content_version=?,
+                   provider_metadata=json_set(provider_metadata, '$.mnr_content_probe', json(?))
+               WHERE id=? AND content_version=? AND provider='moomoo'
+                 AND source_updated_at_utc IS ?
+                 AND (raw_text IS NULL OR trim(raw_text)='')""",
+            (recovered.raw_text, recovered.content_version(),
+             json.dumps(probe, ensure_ascii=False), original.id, original.content_version(),
+             original.source_updated_at_utc.isoformat(timespec="seconds") if original.source_updated_at_utc else None),
+        )
+        conn.commit()
+        return cursor.rowcount == 1
+    finally:
+        conn.close()
+
+
+def _insert_news_observation(
+    conn: sqlite3.Connection, item: NewsItem, *, canonical_news_id: str, seen_at: str
+) -> None:
+    conn.execute(
+        """INSERT OR IGNORE INTO news_observations(
+               article_id,canonical_news_id,provider,provider_article_id,original_url,
+               published_at_utc,first_seen_at_utc,provider_received_at_utc,
+               query_symbols,official_source,provider_metadata
+           ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(article_id) DO UPDATE SET
+               query_symbols=excluded.query_symbols,
+               provider_metadata=excluded.provider_metadata""",
+        (
+            item.id,
+            canonical_news_id,
+            item.provider,
+            item.provider_id,
+            item.url,
+            item.published_at_utc.isoformat(timespec="seconds"),
+            seen_at,
+            item.provider_received_at_utc.isoformat(timespec="seconds")
+            if item.provider_received_at_utc else None,
+            json.dumps(item.query_symbols, ensure_ascii=False),
+            int(item.official_source) if item.official_source is not None else None,
+            json.dumps(item.provider_metadata, ensure_ascii=False, default=str),
+        ),
+    )
+
+
+def record_news_observations(db_path: Path, observations: list[tuple[NewsItem, str]]) -> None:
+    """Keep cross-provider identities even when a canonical URL is already stored."""
+    if not observations:
+        return
+    conn = connect(db_path)
+    try:
+        seen_at = utc_now_iso()
+        for item, canonical_news_id in observations:
+            _insert_news_observation(
+                conn, item, canonical_news_id=canonical_news_id, seen_at=seen_at
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def list_news_observation_sources(
+    db_path: Path, *, read_only: bool = False
+) -> list[tuple[str, str, str]]:
+    """Read canonical id, source article id and provider for Story provenance."""
+    conn = connect(db_path, read_only=read_only)
+    try:
+        rows = conn.execute(
+            "SELECT canonical_news_id,article_id,provider FROM news_observations"
+        ).fetchall()
+        return [(row[0], row[1], row[2]) for row in rows]
+    finally:
+        conn.close()
+
+
+def count_news_observations(db_path: Path) -> int:
+    conn = connect(db_path)
+    try:
+        return int(conn.execute("SELECT count(*) FROM news_observations").fetchone()[0])
+    finally:
+        conn.close()
+
+
+def list_news_replay_provenance(
+    db_path: Path, *, read_only: bool = False
+) -> dict[str, list[dict]]:
+    """Replay 用只读 provenance 视图（additive，无新表/无写接口）。
+
+    只暴露已实际核实的既有列：
+
+    - ``news_items``：id/provider/provider_id/source/url/published_at_utc/
+      source_updated_at_utc/provider_received_at_utc/persisted_at_utc/fetched_at_utc/
+      content_version/official_source/filing_type/accession_number；
+    - ``news_observations``：article_id/canonical_news_id/provider/provider_article_id/
+      original_url/published_at_utc/first_seen_at_utc/provider_received_at_utc/official_source。
+
+    ``canonical_url`` 由既有 ``app.models.news.canonical_url`` 派生（B 类，不入库）。
+    不新增表、不写库；TTE 输入一律 ``read_only=True``。
+    """
+    conn = connect(db_path, read_only=read_only)
+    try:
+        article_rows = conn.execute(
+            "SELECT id, provider, provider_id, source, url, published_at_utc, "
+            "source_updated_at_utc, provider_received_at_utc, persisted_at_utc, "
+            "fetched_at_utc, content_version, official_source, filing_type, "
+            "accession_number FROM news_items ORDER BY published_at_utc DESC, id ASC"
+        ).fetchall()
+        observation_rows = conn.execute(
+            "SELECT article_id, canonical_news_id, provider, provider_article_id, "
+            "original_url, published_at_utc, first_seen_at_utc, provider_received_at_utc, "
+            "official_source FROM news_observations ORDER BY first_seen_at_utc ASC, article_id ASC"
+        ).fetchall()
+    finally:
+        conn.close()
+    articles = [
+        {
+            "id": row["id"],
+            "provider": row["provider"],
+            "provider_id": row["provider_id"],
+            "source": row["source"],
+            "url": row["url"],
+            "canonical_url": canonical_url(row["url"]),
+            "published_at_utc": row["published_at_utc"],
+            "source_updated_at_utc": row["source_updated_at_utc"],
+            "provider_received_at_utc": row["provider_received_at_utc"],
+            "persisted_at_utc": row["persisted_at_utc"],
+            "fetched_at_utc": row["fetched_at_utc"],
+            "content_version": row["content_version"],
+            "official_source": row["official_source"],
+            "filing_type": row["filing_type"],
+            "accession_number": row["accession_number"],
+        }
+        for row in article_rows
+    ]
+    observations = [
+        {
+            "article_id": row["article_id"],
+            "canonical_news_id": row["canonical_news_id"],
+            "provider": row["provider"],
+            "provider_article_id": row["provider_article_id"],
+            "original_url": row["original_url"],
+            "canonical_url": canonical_url(row["original_url"]),
+            "published_at_utc": row["published_at_utc"],
+            "first_seen_at_utc": row["first_seen_at_utc"],
+            "provider_received_at_utc": row["provider_received_at_utc"],
+            "official_source": row["official_source"],
+        }
+        for row in observation_rows
+    ]
+    return {"articles": articles, "observations": observations}
 
 def list_news_items(
     db_path: Path,
@@ -496,10 +745,19 @@ def list_news_items(
                     url=row["url"],
                     published_at_utc=published,
                     source_time_raw=row["source_time_raw"],
+                    source_updated_at_utc=_parse_utc(row["source_updated_at_utc"]),
+                    provider_received_at_utc=_parse_utc(row["provider_received_at_utc"]),
                     related_symbols=json.loads(row["related_symbols"] or "[]"),
+                    query_symbols=json.loads(row["query_symbols"] or "[]"),
+                    company_name_evidence=row["company_name_evidence"],
+                    official_source=bool(row["official_source"]) if row["official_source"] is not None else None,
+                    filing_type=row["filing_type"],
+                    accession_number=row["accession_number"],
+                    provider_metadata=json.loads(row["provider_metadata"] or "{}"),
                     category=row["category"],
                     raw_text=row["raw_text"],
                     fetched_at_utc=fetched,
+                    persisted_at_utc=_parse_utc(row["persisted_at_utc"]),
                 )
             )
         except Exception:  # 坏行跳过并继续
@@ -507,30 +765,14 @@ def list_news_items(
     return items
 
 
-def list_news_items_for_symbol_window(
-    db_path: Path,
-    *,
-    symbol: str,
-    since: datetime | str,
-    until: datetime | str,
+def list_all_news_items_for_alerts(
+    db_path: Path, *, read_only: bool = False
 ) -> list[NewsItem]:
-    """Return every raw provider-related item for one ticker in a bounded window.
-
-    This read path is intentionally separate from the legacy top-N endpoint so
-    relevance counts cannot be distorted by a global or per-request limit.
-    """
-    wanted = str(symbol).strip().upper()
-    since_text = _iso_seconds(since)
-    until_text = _iso_seconds(until)
-    if not wanted or since_text is None or until_text is None:
-        return []
-    conn = connect(db_path)
+    """Return all retained articles for cold-start baselining and revision scans."""
+    conn = connect(db_path, read_only=read_only)
     try:
         rows = conn.execute(
-            "SELECT * FROM news_items WHERE related_symbols LIKE ? "
-            "AND published_at_utc >= ? AND published_at_utc <= ? "
-            "ORDER BY published_at_utc DESC, id ASC",
-            (f'%\"{wanted}\"%', since_text, until_text),
+            "SELECT * FROM news_items ORDER BY published_at_utc DESC"
         ).fetchall()
     finally:
         conn.close()
@@ -552,10 +794,85 @@ def list_news_items_for_symbol_window(
                     url=row["url"],
                     published_at_utc=published,
                     source_time_raw=row["source_time_raw"],
+                    source_updated_at_utc=_parse_utc(row["source_updated_at_utc"]),
+                    provider_received_at_utc=_parse_utc(row["provider_received_at_utc"]),
                     related_symbols=json.loads(row["related_symbols"] or "[]"),
+                    query_symbols=json.loads(row["query_symbols"] or "[]"),
+                    company_name_evidence=row["company_name_evidence"],
+                    official_source=bool(row["official_source"]) if row["official_source"] is not None else None,
+                    filing_type=row["filing_type"],
+                    accession_number=row["accession_number"],
+                    provider_metadata=json.loads(row["provider_metadata"] or "{}"),
                     category=row["category"],
                     raw_text=row["raw_text"],
                     fetched_at_utc=fetched,
+                    persisted_at_utc=_parse_utc(row["persisted_at_utc"]),
+                )
+            )
+        except Exception:
+            continue
+    return items
+
+
+def list_news_items_for_symbol_window(
+    db_path: Path,
+    *,
+    symbol: str,
+    since: datetime | str,
+    until: datetime | str,
+    limit: int | None = None,
+) -> list[NewsItem]:
+    """Return every raw provider-related item for one ticker in a bounded window.
+
+    This read path is intentionally separate from the legacy top-N endpoint so
+    relevance counts cannot be distorted by a global or per-request limit.
+    """
+    wanted = str(symbol).strip().upper()
+    since_text = _iso_seconds(since)
+    until_text = _iso_seconds(until)
+    if not wanted or since_text is None or until_text is None:
+        return []
+    conn = connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT * FROM news_items WHERE related_symbols LIKE ? "
+            "AND published_at_utc >= ? AND published_at_utc <= ? "
+            "ORDER BY published_at_utc DESC, id ASC" + (" LIMIT ?" if limit is not None else ""),
+            (f'%\"{wanted}\"%', since_text, until_text) + ((max(1, min(limit, 5001)),) if limit is not None else ()),
+        ).fetchall()
+    finally:
+        conn.close()
+    items: list[NewsItem] = []
+    for row in rows:
+        try:
+            published = _parse_utc(row["published_at_utc"])
+            fetched = _parse_utc(row["fetched_at_utc"])
+            if published is None or fetched is None:
+                continue
+            items.append(
+                NewsItem(
+                    id=row["id"],
+                    provider=row["provider"],
+                    provider_id=row["provider_id"],
+                    source=row["source"],
+                    title=row["title"],
+                    normalized_title=row["normalized_title"],
+                    url=row["url"],
+                    published_at_utc=published,
+                    source_time_raw=row["source_time_raw"],
+                    source_updated_at_utc=_parse_utc(row["source_updated_at_utc"]),
+                    provider_received_at_utc=_parse_utc(row["provider_received_at_utc"]),
+                    related_symbols=json.loads(row["related_symbols"] or "[]"),
+                    query_symbols=json.loads(row["query_symbols"] or "[]"),
+                    company_name_evidence=row["company_name_evidence"],
+                    official_source=bool(row["official_source"]) if row["official_source"] is not None else None,
+                    filing_type=row["filing_type"],
+                    accession_number=row["accession_number"],
+                    provider_metadata=json.loads(row["provider_metadata"] or "{}"),
+                    category=row["category"],
+                    raw_text=row["raw_text"],
+                    fetched_at_utc=fetched,
+                    persisted_at_utc=_parse_utc(row["persisted_at_utc"]),
                 )
             )
         except Exception:
@@ -1392,10 +1709,19 @@ def list_news_items_by_ids(db_path: Path, news_ids: list[str]) -> list[NewsItem]
                     url=row["url"],
                     published_at_utc=published,
                     source_time_raw=row["source_time_raw"],
+                    source_updated_at_utc=_parse_utc(row["source_updated_at_utc"]),
+                    provider_received_at_utc=_parse_utc(row["provider_received_at_utc"]),
                     related_symbols=json.loads(row["related_symbols"] or "[]"),
+                    query_symbols=json.loads(row["query_symbols"] or "[]"),
+                    company_name_evidence=row["company_name_evidence"],
+                    official_source=bool(row["official_source"]) if row["official_source"] is not None else None,
+                    filing_type=row["filing_type"],
+                    accession_number=row["accession_number"],
+                    provider_metadata=json.loads(row["provider_metadata"] or "{}"),
                     category=row["category"],
                     raw_text=row["raw_text"],
                     fetched_at_utc=fetched,
+                    persisted_at_utc=_parse_utc(row["persisted_at_utc"]),
                 )
             )
         except Exception:

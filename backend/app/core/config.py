@@ -7,10 +7,11 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from datetime import datetime
+from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # backend/app/core/config.py -> parents[0]=core, [1]=app, [2]=backend
@@ -19,6 +20,7 @@ PROJECT_ROOT = BASE_DIR.parent
 
 #: M8.1 运行模式（脚本显式注入；backend 只做解析与校验，绝不自动探测/切换）
 PROVIDER_MODES = frozenset({"mock", "cloud", "moomoo"})
+ALERT_MODES = frozenset({"off", "shadow", "live"})
 #: 新闻补充源可选值
 NEWS_SUPPLEMENT_PROVIDERS = frozenset({"disabled", "finnhub"})
 #: 模式推导用的 provider 名称集合（未知名称交由各 factory 报错）
@@ -38,7 +40,7 @@ class Settings(BaseSettings):
 
     environment: str = "development"
     app_name: str = "market-news-radar"
-    app_version: str = "0.11.0"
+    app_version: str = "0.12.0"
     api_prefix: str = "/api"
     host: str = "127.0.0.1"
     port: int = 8000
@@ -48,6 +50,8 @@ class Settings(BaseSettings):
     log_max_bytes: int = 2 * 1024 * 1024
     log_backup_count: int = 3
     database_path: Path = PROJECT_ROOT / "data" / "market.db"
+    editorial_preview_enabled: bool = False
+    editorial_cache_ttl_seconds: int = 30
     config_dir: Path = PROJECT_ROOT / "config"
     cors_origins: list[str] = Field(
         default_factory=lambda: ["http://127.0.0.1:3000", "http://localhost:3000"]
@@ -93,11 +97,66 @@ class Settings(BaseSettings):
     # 官方基址（可被显式配置覆盖，仅用于离线 stub smoke；不做任何自动探测/切换）
     alpaca_base_url: str = "https://data.alpaca.markets"
     finnhub_base_url: str = "https://api.finnhub.io/api/v1"
+    moomoo_news_enabled: bool = False
+    sec_edgar_enabled: bool = False
+    sec_contact_email: str | None = None
 
     # --- M9：新闻标题中文翻译（可选 DeepL；缺凭证时保留原文且不阻塞新闻） ---
     deepl_api_key: str | None = None
     # 留空时根据 Free key 的 :fx 后缀选择官方 Free/Pro endpoint。
     deepl_base_url: str | None = None
+
+    # --- TG-R1：Telegram-first headless 通知（默认完全关闭） ---
+    alert_mode: Literal["off", "shadow", "live"] = "off"
+    news_recap_guard_enabled: bool = False
+    news_acquisition_guard_enabled: bool = False
+    news_event_evidence_enabled: bool = False
+    notification_recovery_cutoff_utc: datetime | None = None
+    alert_state_path: Path = PROJECT_ROOT / "data" / "alert-state.sqlite"
+    collector_state_path: Path | None = None
+    alert_scan_interval_seconds: float = 15.0
+    display_timezone: str = "America/Los_Angeles"
+    telegram_send_enabled: bool = False
+    # 0 is fail-closed; None (env: unlimited) removes only the daily alert quota.
+    telegram_market_daily_limit: int | None = 0
+    daily_digest_enabled: bool = False
+    daily_digest_send_enabled: bool = False
+    daily_digest_hour: int = Field(default=18, ge=0, le=23)
+    daily_digest_timezone: str = "America/Tijuana"
+    daily_digest_startup_delay_seconds: float = Field(default=60, ge=0, le=600)
+    daily_digest_output_dir: Path = PROJECT_ROOT / ".run" / "daily-digest"
+    daily_digest_cache_path: Path | None = None
+    daily_digest_exclusions_path: Path | None = None
+    daily_digest_control_path: Path | None = None
+    telegram_market_mute_tickers: list[str] = Field(default_factory=list)
+    telegram_bot_token: SecretStr | None = None
+    telegram_chat_id: str | None = None
+    telegram_message_thread_id: int | None = None
+    ai_evaluation_enabled: bool = False
+    ai_provider: str | None = None
+    ai_api_key: SecretStr | None = None
+    ai_base_url: str | None = None
+    # Legacy alias retained for existing local configuration; new code prefers
+    # AI_EVALUATION_ENABLED and still requires an injected provider adapter.
+    ai_enabled: bool = False
+    ai_model: str | None = None
+    ai_timeout_seconds: float = 8.0
+    ai_max_concurrency: int = 1
+    ai_daily_call_limit: int = 0
+    ai_daily_token_limit: int = 0
+
+    # --- V3：Jev 只读旁路评估（默认 off；正常启动和 CI 不产生调用） ---
+    jev_mode: Literal["off", "shadow"] = "off"
+    jev_external_eval_allowed: bool = False
+    jev_api_key: SecretStr | None = None
+    jev_model: str = "jev-1.13.0"
+    jev_sample_limit: int = 60
+    jev_http_attempt_limit: int = 120
+    jev_question_limit: int = 240
+    jev_concurrency: int = 2
+    jev_timeout_seconds: float = 8.0
+    jev_retry_limit: int = 1
+    jev_shadow_report_path: Path = PROJECT_ROOT / ".run" / "editorial-jev" / "latest-report.json"
 
     @field_validator("provider_mode", mode="after")
     @classmethod
@@ -124,6 +183,51 @@ class Settings(BaseSettings):
             )
         return text
 
+    @field_validator("telegram_message_thread_id", mode="after")
+    @classmethod
+    def _positive_thread_id(cls, value: int | None) -> int | None:
+        if value is not None and value <= 0:
+            raise ValueError("telegram_message_thread_id 必须为正整数")
+        return value
+
+    @field_validator("alert_scan_interval_seconds", "ai_timeout_seconds", mode="after")
+    @classmethod
+    def _positive_alert_seconds(cls, value: float) -> float:
+        seconds = float(value)
+        if not 0 < seconds <= 3600:
+            raise ValueError("通知时间参数必须在 (0, 3600] 秒")
+        return seconds
+
+    @field_validator(
+        "ai_max_concurrency", "ai_daily_call_limit", "ai_daily_token_limit", mode="after"
+    )
+    @classmethod
+    def _non_negative_ai_limits(cls, value: int) -> int:
+        number = int(value)
+        if number < 0:
+            raise ValueError("AI 并发/预算不得为负数")
+        return number
+
+    @field_validator("telegram_market_daily_limit", mode="before")
+    @classmethod
+    def _unlimited_market_limit(cls, value):
+        return None if isinstance(value, str) and value.strip().lower() == "unlimited" else value
+
+    @field_validator("telegram_market_daily_limit", mode="after")
+    @classmethod
+    def _non_negative_market_limit(cls, value: int | None) -> int | None:
+        if value is None:
+            return None
+        number = int(value)
+        if number < 0:
+            raise ValueError("telegram_market_daily_limit 不得为负数")
+        return number
+
+    @field_validator("telegram_market_mute_tickers", mode="after")
+    @classmethod
+    def _normalize_market_mutes(cls, value: list[str]) -> list[str]:
+        return sorted({str(item).strip().upper() for item in value if str(item).strip()})
+
     @field_validator("incident_timeout_minutes", mode="after")
     @classmethod
     def _bound_incident_timeout(cls, value: float) -> float:
@@ -134,10 +238,87 @@ class Settings(BaseSettings):
             raise ValueError("incident_timeout_minutes 不得大于 1440（24 小时）")
         return minutes
 
-    @field_validator("log_dir", "database_path", "config_dir", mode="after")
+    @field_validator("editorial_cache_ttl_seconds", mode="after")
     @classmethod
-    def _resolve_relative_paths(cls, value: Path) -> Path:
+    def _bound_editorial_cache_ttl(cls, value: int) -> int:
+        seconds = int(value)
+        if not 1 <= seconds <= 30:
+            raise ValueError("editorial_cache_ttl_seconds 必须在 1..30 秒")
+        return seconds
+
+    @field_validator("jev_sample_limit", mode="after")
+    @classmethod
+    def _bound_jev_samples(cls, value: int) -> int:
+        count = int(value)
+        if not 1 <= count <= 60:
+            raise ValueError("jev_sample_limit 必须在 1..60")
+        return count
+
+    @field_validator("jev_http_attempt_limit", mode="after")
+    @classmethod
+    def _bound_jev_attempts(cls, value: int) -> int:
+        count = int(value)
+        if not 1 <= count <= 120:
+            raise ValueError("jev_http_attempt_limit 必须在 1..120")
+        return count
+
+    @field_validator("jev_question_limit", mode="after")
+    @classmethod
+    def _bound_jev_questions(cls, value: int) -> int:
+        count = int(value)
+        if not 1 <= count <= 240:
+            raise ValueError("jev_question_limit 必须在 1..240")
+        return count
+
+    @field_validator("jev_concurrency", mode="after")
+    @classmethod
+    def _bound_jev_concurrency(cls, value: int) -> int:
+        count = int(value)
+        if not 1 <= count <= 2:
+            raise ValueError("jev_concurrency 必须在 1..2")
+        return count
+
+    @field_validator("jev_timeout_seconds", mode="after")
+    @classmethod
+    def _bound_jev_timeout(cls, value: float) -> float:
+        seconds = float(value)
+        if not 1 <= seconds <= 8:
+            raise ValueError("jev_timeout_seconds 必须在 1..8 秒")
+        return seconds
+
+    @field_validator("jev_retry_limit", mode="after")
+    @classmethod
+    def _bound_jev_retries(cls, value: int) -> int:
+        count = int(value)
+        if not 0 <= count <= 1:
+            raise ValueError("jev_retry_limit 必须在 0..1")
+        return count
+
+    @field_validator(
+        "log_dir",
+        "database_path",
+        "config_dir",
+        "jev_shadow_report_path",
+        "alert_state_path",
+        "collector_state_path",
+        "daily_digest_output_dir",
+        "daily_digest_cache_path",
+        "daily_digest_exclusions_path",
+        "daily_digest_control_path",
+        mode="after",
+    )
+    @classmethod
+    def _resolve_relative_paths(cls, value: Path | None) -> Path | None:
+        if value is None:
+            return None
         return value if value.is_absolute() else (PROJECT_ROOT / value).resolve()
+
+    @field_validator("daily_digest_timezone", mode="after")
+    @classmethod
+    def _digest_timezone(cls, value: str) -> str:
+        from zoneinfo import ZoneInfo
+        ZoneInfo(value)
+        return value
 
     @field_validator("log_max_bytes", mode="after")
     @classmethod
@@ -236,11 +417,18 @@ class NewsConfig(BaseModel):
     investigation_queue_size: int = 100
     moomoo_requests_per_window: int = 10
     moomoo_window_seconds: float = 30.0
+    moomoo_symbols_per_round: int = 4
+    moomoo_max_items_per_query: int = 100
+    sec_symbols_per_round: int = 8
+    sec_max_items_per_symbol: int = 30
     wallstreetcn_public_url: str = "https://wallstreetcn.com/live"
+    #: 新浪财经滚动条数（该源带正文，用于补 moomoo 只有标题的缺口）
+    sina_max_items: int = 40
 
     # --- M8.1：无 OpenD 自选股新闻同步（全部可配置，默认保守） ---
     watchlist_sync_enabled: bool = True
     news_coverage_window_hours: int = 24
+    recovery_max_lookback_days: int = 7
     # 主源（Alpaca）查询窗口与分页上界
     alpaca_lookback_minutes: int = 360
     sync_overlap_minutes: int = 10
@@ -282,7 +470,12 @@ class NewsConfig(BaseModel):
         "finnhub_news_lookback_days",
         "finnhub_symbols_per_round",
         "finnhub_max_items_per_symbol",
+        "moomoo_symbols_per_round",
+        "moomoo_max_items_per_query",
+        "sec_symbols_per_round",
+        "sec_max_items_per_symbol",
         "news_coverage_window_hours",
+        "recovery_max_lookback_days",
         "alpaca_requests_per_window",
         "finnhub_requests_per_window",
         "finnhub_quote_requests_per_window",

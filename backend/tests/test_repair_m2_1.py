@@ -1,4 +1,4 @@
-"""新闻调查与催化路径的定向回归。"""
+"""M2 第 1 次窄返修定向回归（D_REPAIR_M2_1 验收 1–6）。"""
 
 from __future__ import annotations
 

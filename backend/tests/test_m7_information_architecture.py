@@ -1,6 +1,7 @@
 """M7 信息架构验收测试（Incident / CatalystEvent，v0.6.0）。
 
-覆盖信息架构的核心后端验收案例：
+覆盖任务包第七节 10 个验收案例中的 1–9（第 10 项为前端响应式证据，见
+design-evidence/v0.6.0-candidate.1/ 的溢出测量）：
 
 1. CRWV 10 个 MoveEvent、其中 6 个在同方向连续窗口内 → 1 个 ACTIVE Incident；
 2. LITE/COHR/AAOI/GLW 各自 Incident + 同一 Verizon–Corning 新闻簇 → 1 CatalystEvent、4 symbols；
@@ -471,7 +472,7 @@ def test_case8_migration_on_empty_v3_and_repeated_init(tmp_path) -> None:
     # 1) 空库
     empty_db = tmp_path / "empty.db"
     init_db(empty_db)
-    assert SCHEMA_VERSION == 5
+    assert SCHEMA_VERSION == 6
 
     # 2) v3 旧库（含旧数据）→ 升级后旧数据与旧表保留
     legacy_db = tmp_path / "legacy.db"
@@ -516,7 +517,7 @@ def test_case8_migration_on_empty_v3_and_repeated_init(tmp_path) -> None:
         legacy_me = conn.execute("SELECT COUNT(*) AS n FROM market_events").fetchone()["n"]
     finally:
         conn.close()
-    assert versions == [2, 3, 4, 5]
+    assert versions == [2, 3, 4, 5, 6]
     assert legacy_move == 1 and legacy_news == 1 and legacy_me == 1  # 旧数据未丢失
     assert {"incidents", "incident_move_events", "catalyst_events",
             "catalyst_event_news", "catalyst_event_symbols"}.issubset(tables)

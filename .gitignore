@@ -6,9 +6,6 @@ __pycache__/
 .coverage
 htmlcov/
 backend/.env
-.env
-*.pem
-*.key
 
 # ---- Node / frontend ----
 frontend/node_modules/
@@ -22,17 +19,27 @@ data/
 logs/
 smoke-evidence/
 .run/
-design-evidence/
 *.db
 *.db-journal
 *.db-wal
 *.db-shm
 *.sqlite
 *.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
+!.env.example
 
 # ---- 杂项 ----
 .DS_Store
 Thumbs.db
 *.log
-.idea/
-.vscode/
+
+# Private runtime files and credentials
+private/
+operations/
+*.pem
+*.key
+*.pfx
+*.p12

@@ -10,13 +10,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import urllib.parse
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 logger = logging.getLogger("mnr.models.news")
 
@@ -53,10 +54,19 @@ class NewsItem(BaseModel):
     url: Optional[str] = None
     published_at_utc: datetime
     source_time_raw: Optional[str] = None
+    source_updated_at_utc: Optional[datetime] = None
+    provider_received_at_utc: Optional[datetime] = None
     related_symbols: list[str] = list()
+    query_symbols: list[str] = Field(default_factory=list)
+    company_name_evidence: Optional[str] = None
+    official_source: Optional[bool] = None
+    filing_type: Optional[str] = None
+    accession_number: Optional[str] = None
+    provider_metadata: dict[str, Any] = Field(default_factory=dict)
     category: Optional[str] = None
     raw_text: Optional[str] = None
     fetched_at_utc: datetime
+    persisted_at_utc: Optional[datetime] = None
 
     @field_validator("title")
     @classmethod
@@ -87,7 +97,7 @@ class NewsItem(BaseModel):
             return None
         return str(value).strip()[:2000] or None
 
-    @field_validator("related_symbols", mode="after")
+    @field_validator("related_symbols", "query_symbols", mode="after")
     @classmethod
     def _dedupe_symbols(cls, value: list[str]) -> list[str]:
         seen: list[str] = []
@@ -97,8 +107,36 @@ class NewsItem(BaseModel):
                 seen.append(symbol)
         return seen
 
+    @field_validator(
+        "published_at_utc",
+        "source_updated_at_utc",
+        "provider_received_at_utc",
+        "fetched_at_utc",
+        "persisted_at_utc",
+        mode="after",
+    )
+    @classmethod
+    def _require_timezone_aware_utc(
+        cls, value: Optional[datetime]
+    ) -> Optional[datetime]:
+        if value is None:
+            return None
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("news timestamps must be timezone-aware")
+        return value.astimezone(timezone.utc)
+
     def as_json(self) -> dict:
         return self.model_dump(mode="json")
+
+    def content_version(self) -> str:
+        """Stable digest of factual content; transport timestamps do not create revisions."""
+        payload = {
+            "title": self.title,
+            "raw_text": self.raw_text,
+            "url": canonical_url(self.url),
+        }
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 # ---------- 归一化助手（纯函数，供去重/ID 使用） ----------
@@ -121,6 +159,12 @@ def canonical_url(url: Any) -> str | None:
         return None
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return None
+    if parsed.hostname == 'gu.qq.com' and parsed.path == '/resources/shy/news/detail-v2/index.html':
+        route = urllib.parse.urlsplit(parsed.fragment)
+        ids = urllib.parse.parse_qs(route.query).get('id', [])
+        if route.path == '/index' and len(ids) == 1 and re.fullmatch(r'[A-Za-z0-9_-]{1,100}', ids[0]):
+            return urllib.parse.urlunsplit((parsed.scheme.lower(),parsed.netloc.lower(),parsed.path,'',
+                                           '/index?id='+ids[0]))
     query = [
         (k, v)
         for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
@@ -207,7 +251,15 @@ def news_item_from_moomoo_row(
     if not title:
         logger.warning("moomoo news row missing title, drop")
         return None
-    published = parse_moomoo_publish_time(row.get("publish_time"))
+    raw_date = str(row.get("publish_time") or "").strip()
+    date_only = bool(re.fullmatch(r"\d{4}/\d{1,2}/\d{1,2}", raw_date))
+    published = parse_moomoo_publish_time(raw_date)
+    if published is None and date_only:
+        try:
+            # Storage/sort anchor only; not an asserted publication instant.
+            published = datetime.strptime(raw_date, "%Y/%m/%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            date_only = False
     if published is None:
         logger.warning("moomoo news row unreliable publish_time, drop: %s", title[:60])
         return None
@@ -234,6 +286,13 @@ def news_item_from_moomoo_row(
         related_symbols=related,
         category=str(row.get("news_sub_type") or None).strip() or None,
         raw_text=raw_text,
+        provider_metadata={
+            "publish_time": row.get("publish_time"),
+            **({"published_time_precision": "date", "published_time_basis": "date_sort_anchor_not_publication_instant",
+                "source_timezone": "unknown"} if date_only else {}),
+            "news_sub_type": row.get("news_sub_type"),
+            "related_securities": related,
+        },
         fetched_at_utc=fetched_at_utc,
     )
 
@@ -342,7 +401,11 @@ def merge_news_relations(existing: NewsItem, incoming: NewsItem) -> NewsItem:
             if (symbol := str(raw).strip().upper())
         }
     )
-    return existing.model_copy(update={"related_symbols": related})
+    query_symbols = sorted(set(existing.query_symbols) | set(incoming.query_symbols))
+    return existing.model_copy(update={
+        "related_symbols": related,
+        "query_symbols": query_symbols,
+    })
 
 
 def news_item_from_alpaca_article(
@@ -371,6 +434,7 @@ def news_item_from_alpaca_article(
     source_raw = row.get("source")
     source = str(source_raw).strip() if source_raw is not None else ""
     summary = row.get("summary")
+    source_updated = parse_rfc3339_utc(row.get("updated_at"))
     return NewsItem(
         id=stable_news_id(
             "alpaca",
@@ -387,9 +451,15 @@ def news_item_from_alpaca_article(
         url=str(url).strip()[:2048] if url else None,
         published_at_utc=published,
         source_time_raw=str(row.get("created_at")).strip(),
+        source_updated_at_utc=source_updated,
         related_symbols=_as_str_list(row.get("symbols")),
         category=None,
         raw_text=str(summary).strip()[:2000] if summary else None,
+        provider_metadata={
+            "author": row.get("author"),
+            "updated_at": row.get("updated_at"),
+            "symbols": _as_str_list(row.get("symbols")),
+        },
         fetched_at_utc=fetched_at_utc,
     )
 
@@ -404,7 +474,7 @@ def news_item_from_finnhub_company_news(
 
     - `datetime` 为 Unix 秒；缺失/非法即丢弃（不猜时间）。
     - `id` 缺失时使用既有 `stable_news_id`（canonical url → 标题+时间哈希），不另造去重体系。
-    - `related` 为空时使用**本次查询的 symbol**（真实查询上下文，不是猜测）。
+    - `related` 只保留 Provider 明示标签；查询 symbol 单独保留为上下文。
     """
     if not isinstance(row, dict):
         return None
@@ -422,8 +492,6 @@ def news_item_from_finnhub_company_news(
     source_raw = row.get("source")
     source = str(source_raw).strip() if source_raw is not None else ""
     related = _as_str_list(row.get("related"))
-    if not related:
-        related = _as_str_list(query_symbol)
     summary = row.get("summary")
     category = row.get("category")
     return NewsItem(
@@ -443,7 +511,12 @@ def news_item_from_finnhub_company_news(
         published_at_utc=published,
         source_time_raw=str(row.get("datetime")).strip(),
         related_symbols=related,
+        query_symbols=_as_str_list(query_symbol),
         category=str(category).strip()[:200] if category else None,
         raw_text=str(summary).strip()[:2000] if summary else None,
+        provider_metadata={
+            "category": category,
+            "related": _as_str_list(row.get("related")),
+        },
         fetched_at_utc=fetched_at_utc,
     )

@@ -422,7 +422,7 @@ def test_provider_init_failure_keeps_health_and_reports_unavailable(tmp_path) ->
     with TestClient(app) as client:
         health = client.get("/api/health")
         assert health.status_code == 200
-        assert health.json()["version"] == "0.11.0"
+        assert health.json()["version"] == "0.12.0"
 
         status = client.get("/api/news-provider-status")
         assert status.status_code == 200

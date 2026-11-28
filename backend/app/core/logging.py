@@ -65,6 +65,8 @@ _ACTIVE_SIGNATURE: tuple | None = None
 
 
 def _redact(text: str) -> str:
+    text = re.sub(r"(?i)(https?://)[^/\\s@]+@", r"\1***@", text)
+    text = re.sub(r"(?i)(api\.telegram\.org/bot)[^/\s]+", r"\1***", text)
     return _SENSITIVE_PATTERN.sub(lambda m: f"{m.group(1)}=***", text)
 
 
@@ -156,6 +158,8 @@ def setup_logging(
         int(max_bytes),
         int(backup_count),
     )
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
     root = logging.getLogger(_LOGGER_NAME)
     root.setLevel(resolved_level)
 

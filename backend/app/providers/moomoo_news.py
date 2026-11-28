@@ -25,9 +25,20 @@ from app.providers.news_base import (
     NewsProvider,
     NewsProviderDegraded,
     NewsProviderError,
+    SymbolNewsProvider,
 )
+from app.services.news_limiter import SlidingWindowRateLimiter
 
 logger = logging.getLogger("mnr.providers.moomoo_news")
+
+
+async def _check_opend_listener(host, port):
+    try:
+        _, writer = await asyncio.wait_for(asyncio.open_connection(host,port),2)
+        writer.close()
+        await writer.wait_closed()
+    except (OSError, asyncio.TimeoutError) as exc:
+        raise NewsProviderError('OpenD unavailable: local listener not ready',reason_code='opend_unavailable') from exc
 
 try:  # 可选依赖
     import moomoo as _moomoo  # type: ignore
@@ -48,6 +59,7 @@ class MoomooNewsProvider(NewsProvider):
         self.port = int(port)
         self._ctx: Any = None
         self._closed = False
+        self.last_search_raw_count = 0
 
     async def connect(self) -> None:
         if _SDK_IMPORT_ERROR:
@@ -74,7 +86,7 @@ class MoomooNewsProvider(NewsProvider):
         def _search() -> tuple[int, Any]:
             return self._ctx.get_search_news(
                 keyword=query,
-                max_count=max(1, min(int(limit), 200)),
+                max_count=max(1, min(int(limit), 100)),
                 news_sub_type="ALL",
             )
 
@@ -88,6 +100,7 @@ class MoomooNewsProvider(NewsProvider):
 
         fetched = datetime.now(timezone.utc)
         rows = _rows(data)
+        self.last_search_raw_count = len(rows)
         items: list[NewsItem] = []
         precision_drops = 0
         for row in rows:
@@ -106,7 +119,7 @@ class MoomooNewsProvider(NewsProvider):
             # 原始非空但没有任何一行有可靠发布时间：显式降级，不冒充空结果/connected
             raise NewsProviderDegraded(
                 f"{REASON_INSUFFICIENT_PUBLISH_TIME_PRECISION}: "
-                f"{precision_drops}/{len(rows)} 行 publish_time 精度不足（仅月/日，不猜年份或时刻），"
+                f"{precision_drops}/{len(rows)} 行 publish_time 缺少可用完整日期/时间（不猜年份或时刻），"
                 "本轮无可用新闻",
                 reason_code=REASON_INSUFFICIENT_PUBLISH_TIME_PRECISION,
             )
@@ -133,3 +146,77 @@ def _rows(data: Any) -> list[dict]:
     if isinstance(data, list):
         return [dict(r) for r in data if isinstance(r, dict)]
     return []
+
+
+class MoomooSymbolNewsProvider(SymbolNewsProvider):
+    """Bounded ticker/company search; query context never becomes subject evidence."""
+
+    name = "moomoo"
+    configured = True
+
+    def __init__(
+        self,
+        *,
+        host: str,
+        port: int,
+        companies: dict[str, str],
+        limiter: SlidingWindowRateLimiter,
+        person_aliases: dict[str, list[str]] | None = None,
+    ) -> None:
+        self.search_provider = MoomooNewsProvider(host=host, port=port)
+        self.companies = {key.upper(): value.strip() for key, value in companies.items() if value.strip()}
+        self.limiter = limiter
+        self.person_aliases = person_aliases or {}
+
+    async def connect(self) -> None:
+        await _check_opend_listener(self.search_provider.host,self.search_provider.port)
+        await self.search_provider.connect()
+
+    async def close(self) -> None:
+        await self.search_provider.close()
+
+    async def fetch_symbols(
+        self, symbols: list[str], *, since: datetime, until: datetime, max_items: int
+    ) -> list[NewsItem]:
+        if self.search_provider._ctx is None:
+            await self.connect()
+        found: dict[str, NewsItem] = {}
+        for symbol in symbols:
+            queries = [symbol]
+            company = self.companies.get(symbol.upper())
+            if company and company.casefold() != symbol.casefold():
+                queries.append(company)
+            people=self.person_aliases.get(symbol.upper(), [])
+            if people:
+                queries.extend([str(people[0]).strip(), f'{company} CEO'] if company else [str(people[0]).strip()])
+            queries=list(dict.fromkeys(q for q in queries if q))
+            for query in queries:
+                await self.limiter.acquire()
+                limit = min(100, max(1, int(max_items)))
+                try:
+                    rows = await self.search_provider.search(query, limit=limit)
+                except NewsProviderDegraded:
+                    raise
+                except NewsProviderError:
+                    await self.search_provider.close()
+                    raise
+                truncated = self.search_provider.last_search_raw_count >= limit
+                for item in rows:
+                    if item.provider_metadata.get("published_time_precision") == "date":
+                        # Conservative day overlap while the source timezone is unknown.
+                        from datetime import timedelta
+                        if not since.date()-timedelta(days=1) <= item.published_at_utc.date() <= until.date()+timedelta(days=1):
+                            continue
+                    elif not since <= item.published_at_utc <= until:
+                        continue
+                    prior = found.get(item.id)
+                    context = list(prior.query_symbols if prior else [])
+                    if symbol.upper() not in context:
+                        context.append(symbol.upper())
+                    metadata = dict(item.provider_metadata)
+                    metadata["search_truncated"] = truncated
+                    found[item.id] = item.model_copy(update={
+                        "query_symbols": context,
+                        "provider_metadata": metadata,
+                    })
+        return list(found.values())

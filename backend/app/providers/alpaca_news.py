@@ -34,6 +34,11 @@ _NEWS_PATH = "/v1beta1/news"
 _ALLOWED_SYMBOL_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")
 
 
+class NewsFetchResult(list[NewsItem]):
+    """Per-call page exhaustion; valid item count alone cannot prove coverage."""
+    truncated: bool = False
+
+
 def _looks_like_symbol(query: str) -> bool:
     text = (query or "").strip().upper()
     if not (1 <= len(text) <= 12):
@@ -156,7 +161,7 @@ class AlpacaNewsProvider(SymbolNewsProvider, NewsProvider):
             "APCA-API-SECRET-KEY": self.api_secret_key,
         }
 
-        items: list[NewsItem] = []
+        items = NewsFetchResult()
         seen_ids: set[str] = set()
         self.last_page_count = 0
         for _page in range(self.max_pages):
@@ -183,15 +188,60 @@ class AlpacaNewsProvider(SymbolNewsProvider, NewsProvider):
                 item = news_item_from_alpaca_article(row, fetched_at_utc=fetched)
                 if item is None or item.id in seen_ids:
                     continue
+                item = item.model_copy(update={"query_symbols": list(wanted)})
                 seen_ids.add(item.id)
                 items.append(item)
                 if len(items) >= max(1, int(max_items)):
+                    items.truncated = True
                     return items
             token = payload.get("next_page_token")
             if not token or not isinstance(token, str):
                 break
             params["page_token"] = token
+        else:
+            items.truncated = True
         return items
+
+    async def fetch_history_page(self, symbols: list[str], *, since: datetime,
+                                 until: datetime, cursor: str | None = None):
+        """One auditable page for opt-in catch-up; existing live API is unchanged."""
+        from app.catchup.models import HistoryPage, utc
+        since, until = utc(since), utc(until)
+        if not symbols or since >= until:
+            raise ValueError("bounded symbols and half-open time window required")
+        if not self.configured:
+            raise NewsProviderError("Alpaca credentials missing",
+                                    reason_code=REASON_CREDENTIALS_MISSING)
+        if self._client is None:
+            await self.connect()
+        params = {"symbols": ",".join(symbols), "start": _iso_z(since),
+                  "end": _iso_z(until), "sort": "desc", "limit": self.page_limit,
+                  "include_content": "true" if self.include_content else "false",
+                  "exclude_contentless": "false"}
+        if cursor:
+            params["page_token"] = cursor
+        if self.limiter is not None:
+            await self.limiter.acquire()
+        payload = await request_json(
+            self._client, "GET", f"{self.base_url}{_NEWS_PATH}", provider=self.name,
+            params=params, headers={"APCA-API-KEY-ID": self.api_key_id,
+                                    "APCA-API-SECRET-KEY": self.api_secret_key},
+            max_bytes=self.response_max_bytes)
+        if not isinstance(payload, dict) or not isinstance(payload.get("news"), list):
+            raise ProviderError("invalid history page", reason_code="provider_error")
+        token = payload.get("next_page_token")
+        if token is not None and not isinstance(token, str):
+            raise ProviderError("invalid history cursor", reason_code="provider_error")
+        fetched, items, rejected = self._now(), [], 0
+        for row in payload["news"]:
+            item = news_item_from_alpaca_article(row, fetched_at_utc=fetched)
+            if item is None:
+                rejected += 1
+            elif since <= item.published_at_utc < until:
+                items.append(item.model_copy(update={"query_symbols": list(symbols)}))
+        return HistoryPage(tuple(items), len(payload["news"]), token or None,
+                           not bool(token), rejected, True,
+                           "invalid_rows" if rejected else "")
 
     # ---------- 内部 ----------
 

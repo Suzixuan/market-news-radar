@@ -20,7 +20,19 @@ def settings() -> Settings:
 def test_settings_defaults(settings: Settings) -> None:
     assert settings.app_name == "market-news-radar"
     assert settings.environment == "development"
-    assert settings.app_version == "0.11.0"
+    assert settings.app_version == "0.12.0"
+
+
+def test_telegram_secret_is_redacted_and_alerts_default_off() -> None:
+    # Assert class defaults, not the operator's ignored local .env (which may
+    # intentionally run shadow while send remains disabled).
+    settings = Settings(
+        _env_file=None,
+        telegram_bot_token="123456:private-test-token",
+    )
+    assert settings.alert_mode == "off"
+    assert settings.telegram_send_enabled is False
+    assert "private-test-token" not in repr(settings)
     assert settings.api_prefix == "/api"
     assert settings.quote_provider == "mock"
     assert settings.moomoo_host == "127.0.0.1"

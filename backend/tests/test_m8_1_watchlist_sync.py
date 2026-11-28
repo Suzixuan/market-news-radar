@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -28,9 +29,12 @@ from app.services.news_deduper import NewsDeduper
 from app.services.provider_status import (
     ROLE_NEWS_PRIMARY,
     ROLE_NEWS_SUPPLEMENT,
+    ROLE_NEWS_MOOMOO,
+    ROLE_NEWS_SEC,
     ProviderStatusRegistry,
 )
 from app.services.watchlist_sync import WatchlistNewsSyncService, pick_interval
+from app.services.news_cursor_store import NewsCursorStore
 
 NOW = datetime(2026, 9, 11, 15, 0, tzinfo=timezone.utc)
 
@@ -116,6 +120,7 @@ def _service(
     config: NewsConfig | None = None,
     hub=None,
     symbols=("LITE", "GLW", "CRWV"),
+    cursor_store=None,
 ):
     db_path = tmp_path / "market.db"
     init_db(db_path)
@@ -148,6 +153,7 @@ def _service(
         clock=clock,
         monotonic=lambda: clock().timestamp(),
         random_fn=lambda: 0.5,  # 抖动固定，测试可确定
+        cursor_store=cursor_store,
     )
     return service, db_path, registry
 
@@ -173,6 +179,30 @@ def test_sync_writes_news_without_any_move_event(tmp_path) -> None:
     assert primary.calls[0]["since"] < primary.calls[0]["until"]
 
 
+def test_primary_batches_all_watchlist_symbols_without_starving_tail(tmp_path) -> None:
+    symbols = tuple(f"T{i:02d}" for i in range(45))
+    primary = StubSymbolProvider(name="alpaca", items=[])
+    config = NewsConfig(alpaca_symbols_per_request=20)
+    service, _, registry = _service(
+        tmp_path,
+        primary=primary,
+        symbols=symbols,
+        config=config,
+    )
+
+    outcome = asyncio.run(service.sync_once())
+
+    assert outcome["primary"]["status"] == "ok"
+    assert [call["symbols"] for call in primary.calls] == [
+        list(symbols[:20]),
+        list(symbols[20:40]),
+        list(symbols[40:]),
+    ]
+    assert {symbol for call in primary.calls for symbol in call["symbols"]} == set(symbols)
+    entry = registry.entry(ROLE_NEWS_PRIMARY)
+    assert entry is not None and entry.last_success_at_utc == NOW
+
+
 def test_sync_dedupes_across_rounds_and_across_providers(tmp_path) -> None:
     shared_url = "https://example.invalid/same-story"
     primary_item = _news("alpaca:1", url=shared_url)
@@ -194,6 +224,52 @@ def test_sync_dedupes_across_rounds_and_across_providers(tmp_path) -> None:
     assert first["written"] == 1
     assert first["skipped_duplicates"] >= 1
     assert second["written"] == 0  # 跨轮次幂等
+    with sqlite3.connect(db_path) as conn:
+        observations = conn.execute(
+            "SELECT article_id, canonical_news_id FROM news_observations ORDER BY article_id"
+        ).fetchall()
+    assert observations == [("alpaca:1", "alpaca:1"), ("finnhub:9", "alpaca:1")]
+
+
+def test_same_round_title_cluster_keeps_each_provider_observation(tmp_path) -> None:
+    shared = "Company Announces Major Contract"
+    primary = StubSymbolProvider(name="alpaca", items=[
+        _news("alpaca:cluster", title=shared, url="https://example.invalid/a"),
+        _news("finnhub:cluster", provider="finnhub", title=shared,
+              url="https://example.invalid/b"),
+    ])
+    service, db_path, _ = _service(tmp_path, primary=primary)
+    asyncio.run(service.sync_once())
+    with sqlite3.connect(db_path) as conn:
+        observations = conn.execute(
+            "SELECT article_id, canonical_news_id FROM news_observations ORDER BY article_id"
+        ).fetchall()
+    assert len(observations) == 2
+    assert observations[0][1] == observations[1][1]
+
+
+def test_sync_same_article_id_persists_content_revision_but_not_timestamp_only(tmp_path) -> None:
+    original = _news("alpaca:revision").model_copy(
+        update={"raw_text": "LITE says the outage will last two weeks."}
+    )
+    primary = StubSymbolProvider(name="alpaca", items=[original])
+    service, db_path, _registry = _service(tmp_path, primary=primary)
+    assert asyncio.run(service.sync_once())["written"] == 1
+
+    timestamp_only = original.model_copy(
+        update={"source_updated_at_utc": NOW + timedelta(minutes=1)}
+    )
+    primary.items = [timestamp_only]
+    assert asyncio.run(service.sync_once())["written"] == 0
+
+    revised = timestamp_only.model_copy(
+        update={"raw_text": "LITE says the outage will now last six weeks."}
+    )
+    primary.items = [revised]
+    assert asyncio.run(service.sync_once())["written"] == 1
+    stored = list_news_items(db_path, limit=10)
+    assert stored[0].raw_text == "LITE says the outage will now last six weeks."
+    assert stored[0].fetched_at_utc == original.fetched_at_utc
 
 
 def test_sync_provider_failure_is_isolated_and_does_not_touch_last_success(tmp_path) -> None:
@@ -293,6 +369,141 @@ def test_sync_rotation_advances_for_supplement(tmp_path) -> None:
     assert first_round == ["LITE", "GLW"]  # 未检查者按 watchlist 稳定顺序优先
     assert second_round == ["CRWV", "LITE"]  # 尾部 ticker 不被饿死，轮转真实推进
     assert set(first_round) != set(second_round)
+
+
+def test_persisted_cursors_resume_bounded_backfill_and_fair_rotation(tmp_path) -> None:
+    now = {"value": NOW}
+    clock = lambda: now["value"]
+    cursor_path = tmp_path / "collector-state.sqlite"
+    primary = StubSymbolProvider(name="alpaca", items=[])
+    supplement = StubSymbolProvider(name="finnhub", items=[])
+    service, db_path, _ = _service(
+        tmp_path, primary=primary, supplement=supplement, clock=clock,
+        cursor_store=NewsCursorStore(cursor_path),
+    )
+    asyncio.run(service.sync_once())
+    cursors = NewsCursorStore(cursor_path).snapshot()
+    assert cursors[(ROLE_NEWS_PRIMARY, "*")][1] == NOW
+    assert cursors[(ROLE_NEWS_SUPPLEMENT, "LITE")][1] == NOW
+    assert cursors[(ROLE_NEWS_SUPPLEMENT, "GLW")][1] == NOW
+
+    now["value"] = NOW + timedelta(hours=26)
+    gap_item = _news(
+        "alpaca:gap", title="LITE Announces a New Contract",
+        url="https://example.invalid/gap", published=NOW + timedelta(hours=1),
+    )
+    primary = StubSymbolProvider(name="alpaca", items=[gap_item])
+    supplement = StubSymbolProvider(name="finnhub", items=[])
+    resumed, _, _ = _service(
+        tmp_path, primary=primary, supplement=supplement, clock=clock,
+        cursor_store=NewsCursorStore(cursor_path),
+    )
+    asyncio.run(resumed.sync_once())
+    assert primary.calls[0]["since"] == NOW - timedelta(minutes=10)
+    assert primary.calls[0]["until"] == NOW + timedelta(hours=23, minutes=50)
+    assert [call["symbols"][0] for call in supplement.calls] == ["CRWV", "LITE"]
+    assert supplement.calls[1]["since"] == now["value"] - timedelta(hours=24)
+    snapshot = NewsCursorStore(cursor_path).snapshot()
+    assert snapshot[(ROLE_NEWS_SUPPLEMENT, "LITE")][1] == NOW
+    assert snapshot[(ROLE_NEWS_SUPPLEMENT + ":recent", "LITE")][1] == now["value"]
+    assert NewsCursorStore(cursor_path).snapshot()[(ROLE_NEWS_PRIMARY, "*")][1] == primary.calls[0]["until"]
+    asyncio.run(resumed.sync_once())
+    assert len(list_news_items(db_path, limit=20)) == 1
+
+
+def test_capped_provider_result_does_not_claim_coverage(tmp_path) -> None:
+    cursor = NewsCursorStore(tmp_path / "collector-state.sqlite")
+    primary = StubSymbolProvider(name="alpaca", items=[_news("alpaca:cap")])
+    cfg = NewsConfig(alpaca_page_limit=1, alpaca_max_pages=1)
+    service, _, registry = _service(
+        tmp_path, primary=primary, config=cfg, cursor_store=cursor,
+    )
+    result = asyncio.run(service.sync_once())
+    assert result["primary"]["status"] == "limited"
+    assert cursor.snapshot()[(ROLE_NEWS_PRIMARY, "*")][1] is None
+    assert registry.entry(ROLE_NEWS_PRIMARY).as_json(NOW)["health_state"] == "degraded"
+
+
+def test_dense_primary_batch_shrinks_without_skipping_other_batch(tmp_path) -> None:
+    class DenseAlpaca(StubSymbolProvider):
+        async def fetch_symbols(self, symbols, *, since, until, max_items):
+            self.calls.append({"symbols": list(symbols), "since": since, "until": until,
+                               "max_items": max_items})
+            rows = [item for item in self.items
+                    if since <= item.published_at_utc <= until
+                    and set(item.related_symbols).intersection(symbols)]
+            rows.sort(key=lambda item: item.published_at_utc, reverse=True)
+            return rows[:max_items]
+
+    items = [
+        _news(f"alpaca:dense-{index}", title=f"LITE Event {index}",
+              url=f"https://example.invalid/dense-{index}",
+              published=NOW - timedelta(hours=24) + timedelta(minutes=3 * index))
+        for index in range(150)
+    ]
+    items.append(_news("alpaca:glw", title="GLW Reports New Contract",
+                       url="https://example.invalid/glw", related=["GLW"]))
+    primary = DenseAlpaca(name="alpaca", items=items)
+    cursor = NewsCursorStore(tmp_path / "collector-state.sqlite")
+    service, db_path, _ = _service(
+        tmp_path, primary=primary, symbols=("LITE", "GLW"), cursor_store=cursor,
+        config=NewsConfig(alpaca_page_limit=10, alpaca_max_pages=10,
+                          alpaca_symbols_per_request=1),
+    )
+
+    first = asyncio.run(service.sync_once())
+    assert first["primary"]["status"] == "backfill"
+    assert [call["until"] for call in primary.calls[:4]] == [
+        NOW, NOW - timedelta(hours=12), NOW - timedelta(hours=18),
+        NOW - timedelta(hours=21),
+    ]
+    assert primary.calls[4]["symbols"] == ["GLW"]
+    assert cursor.snapshot()[(ROLE_NEWS_PRIMARY, "*")][1] == NOW - timedelta(hours=21)
+
+    second = asyncio.run(service.sync_once())
+    assert second["primary"]["status"] == "ok"
+    assert cursor.snapshot()[(ROLE_NEWS_PRIMARY, "*")][1] == NOW
+    with sqlite3.connect(db_path) as conn:
+        total, unique = conn.execute("SELECT count(*), count(DISTINCT id) FROM news_items").fetchone()
+    assert total == unique
+
+
+def test_finnhub_dense_window_shrinks_before_advancing_cursor(tmp_path) -> None:
+    class DenseFinnhub(StubSymbolProvider):
+        async def fetch_symbols(self, symbols, *, since, until, max_items):
+            self.calls.append({"symbols": list(symbols), "since": since, "until": until,
+                               "max_items": max_items})
+            rows = [item for item in self.items if since <= item.published_at_utc <= until]
+            rows.sort(key=lambda item: item.published_at_utc, reverse=True)
+            return rows[:max_items]
+
+    items = [
+        _news(f"finnhub:{index}", provider="finnhub", title=f"NVDA Event {index}",
+              url=f"https://example.invalid/nvda-{index}", related=["NVDA"],
+              published=NOW - timedelta(hours=24) + timedelta(minutes=30 * index))
+        for index in range(40)
+    ]
+    supplement = DenseFinnhub(name="finnhub", items=items)
+    cursor = NewsCursorStore(tmp_path / "collector-state.sqlite")
+    service, _, _ = _service(
+        tmp_path, primary=None, supplement=supplement, symbols=("NVDA",),
+        config=NewsConfig(finnhub_symbols_per_round=1, finnhub_max_items_per_symbol=20),
+        cursor_store=cursor,
+    )
+    result = asyncio.run(service.sync_once())
+    assert len(supplement.calls) == 3  # 24h cap, 12h cap, 6h below cap
+    assert result["supplement"]["status"] == "backfill"
+    assert cursor.snapshot()[(ROLE_NEWS_SUPPLEMENT, "NVDA")][1] == NOW - timedelta(hours=18)
+
+
+def test_failed_cursor_attempt_never_moves_success_backward(tmp_path) -> None:
+    cursor = NewsCursorStore(tmp_path / "collector-state.sqlite")
+    cursor.initialize()
+    cursor.record(ROLE_NEWS_SUPPLEMENT, "LITE", attempted_at=NOW, successful_until=NOW)
+    cursor.record(ROLE_NEWS_SUPPLEMENT, "LITE", attempted_at=NOW + timedelta(minutes=1))
+    cursor.record(ROLE_NEWS_SUPPLEMENT, "LITE", attempted_at=NOW - timedelta(minutes=1),
+                  successful_until=NOW - timedelta(minutes=1))
+    assert cursor.snapshot()[(ROLE_NEWS_SUPPLEMENT, "LITE")] == (NOW + timedelta(minutes=1), NOW)
 
 
 # ---------------- 优先刷新 ----------------
@@ -509,3 +720,166 @@ def test_mock_mode_startup_has_no_cloud_dependencies(tmp_path) -> None:
         assert client.get("/api/news-provider-status").json()["mode"] == "mock"
         assert app.state.news_sync_service.enabled is False
         assert client.get("/api/quotes").status_code == 200
+
+
+def test_extra_provider_outage_recovery_does_not_stop_primary(tmp_path) -> None:
+    primary = StubSymbolProvider(name="alpaca", items=[_news("alpaca:healthy")])
+    sec = StubSymbolProvider(name="sec_edgar", error=RuntimeError("fixture outage"))
+    service, db_path, registry = _service(tmp_path, primary=primary)
+    service.extra_providers[ROLE_NEWS_SEC] = sec
+    registry.register(ROLE_NEWS_SEC, sec.name, selected=True, configured=True,
+                      stale_after_seconds=600)
+    first = asyncio.run(service.sync_once())
+    assert first["primary"]["status"] == "ok"
+    assert first["extra"][ROLE_NEWS_SEC]["status"] == "error"
+    assert registry.overall_news_status() == "operational"
+    assert registry.entry(ROLE_NEWS_SEC).consecutive_failures == 1
+    sec.error = None
+    sec.items = [_news("sec_edgar:recovered", provider="sec_edgar",
+                       url="https://example.invalid/sec-recovered")]
+    second = asyncio.run(service.sync_once(forced=True))
+    assert second["extra"][ROLE_NEWS_SEC]["status"] == "ok"
+    assert registry.entry(ROLE_NEWS_SEC).consecutive_failures == 0
+    assert registry.entry(ROLE_NEWS_SEC).last_recovery_at_utc == NOW
+    assert {row.provider for row in list_news_items(db_path)} == {"alpaca", "sec_edgar"}
+
+
+def test_moomoo_rotation_reaches_all_watchlist_symbols(tmp_path) -> None:
+    symbols = tuple(f"T{i:02d}" for i in range(61))
+    moomoo = StubSymbolProvider(name="moomoo")
+    service, _, registry = _service(
+        tmp_path, primary=None, symbols=symbols,
+        config=NewsConfig(moomoo_symbols_per_round=4),
+    )
+    service.extra_providers[ROLE_NEWS_MOOMOO] = moomoo
+    registry.register(ROLE_NEWS_MOOMOO, moomoo.name, selected=True,
+                      configured=True, stale_after_seconds=600)
+    for _ in range(16):
+        asyncio.run(service.sync_once())
+    assert {call["symbols"][0] for call in moomoo.calls} == set(symbols)
+
+
+def test_extra_provider_uses_its_own_bounded_timeout(tmp_path) -> None:
+    class SlowMoomoo(StubSymbolProvider):
+        async def fetch_symbols(self, symbols, *, since, until, max_items):
+            await asyncio.sleep(0.02)
+            return await super().fetch_symbols(
+                symbols, since=since, until=until, max_items=max_items
+            )
+
+    moomoo = SlowMoomoo(name="moomoo")
+    service, _, registry = _service(tmp_path, primary=None, symbols=("ORCL",))
+    service.provider_timeout_seconds = 0.001
+    service.extra_providers[ROLE_NEWS_MOOMOO] = moomoo
+    registry.register(ROLE_NEWS_MOOMOO, moomoo.name, selected=True,
+                      configured=True, stale_after_seconds=600)
+    assert service._per_symbol_timeout(ROLE_NEWS_MOOMOO) == 40.0
+    assert service._per_symbol_timeout(ROLE_NEWS_SEC) == 60.0
+    assert asyncio.run(service.sync_once())["extra"][ROLE_NEWS_MOOMOO]["status"] == "ok"
+
+
+def test_slow_primary_does_not_block_supplement_persistence_or_change_canonical(tmp_path):
+    async def run():
+        release = asyncio.Event()
+        class Slow(StubSymbolProvider):
+            async def fetch_symbols(self, *args, **kwargs):
+                await release.wait()
+                return await super().fetch_symbols(*args, **kwargs)
+        primary = Slow(name="alpaca", items=[_news("alpaca:slow")])
+        supplement = StubSymbolProvider(name="finnhub", items=[_news("finnhub:fast", provider="finnhub")])
+        service, db_path, registry = _service(tmp_path, primary=primary, supplement=supplement, symbols=("LITE",))
+        task = asyncio.create_task(service.sync_once())
+        try:
+            for _ in range(100):
+                if list_news_items(db_path): break
+                await asyncio.sleep(.005)
+            assert [row.id for row in list_news_items(db_path)] == ["finnhub:fast"]
+            assert not task.done()
+            assert registry.entry(ROLE_NEWS_SUPPLEMENT).last_success_at_utc == NOW
+            release.set()
+            result = await asyncio.wait_for(task, 1)
+            assert result["primary"]["status"] == result["supplement"]["status"] == "ok"
+            assert [row.id for row in list_news_items(db_path)] == ["finnhub:fast"]
+            with sqlite3.connect(db_path) as conn:
+                assert conn.execute("SELECT COUNT(*) FROM news_observations").fetchone()[0] == 2
+            assert len(primary.calls) == len(supplement.calls) == 1
+        finally:
+            release.set()
+            if not task.done(): await task
+    asyncio.run(run())
+
+
+def test_cancelled_parallel_round_joins_provider_tasks_and_can_resume(tmp_path):
+    async def run():
+        entered, finished = asyncio.Event(), asyncio.Event()
+        release = asyncio.Event()
+        class Blocked(StubSymbolProvider):
+            async def fetch_symbols(self, *args, **kwargs):
+                entered.set()
+                try:
+                    await release.wait()
+                    return await super().fetch_symbols(*args, **kwargs)
+                finally:
+                    finished.set()
+        service, _, _ = _service(tmp_path, primary=Blocked(name="alpaca"), supplement=StubSymbolProvider(name="finnhub"), symbols=("LITE",))
+        task = asyncio.create_task(service.sync_once())
+        await asyncio.wait_for(entered.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError): await task
+        assert finished.is_set() and not service._sync_lock.locked()
+        release.set()
+        assert (await asyncio.wait_for(service.sync_once(), 1))["primary"]["status"] == "ok"
+    asyncio.run(run())
+
+
+def test_current_news_query_escapes_stuck_backfill_without_erasing_history_gap(tmp_path):
+    now = {"value": NOW}
+    path = tmp_path / "collector-state.sqlite"
+    cursor = NewsCursorStore(path)
+    cursor.initialize()
+    old = NOW - timedelta(days=23)
+    cursor.record(ROLE_NEWS_SUPPLEMENT, "LITE", attempted_at=old, successful_until=old)
+    supplement = StubSymbolProvider(name="finnhub", items=[_news("finnhub:fresh", provider="finnhub", published=NOW - timedelta(minutes=1))])
+    service, db_path, _ = _service(tmp_path, primary=None, supplement=supplement, symbols=("LITE",), cursor_store=cursor, clock=lambda: now["value"])
+    first = asyncio.run(service.sync_once())
+    assert supplement.calls[0]["until"] == NOW
+    assert supplement.calls[0]["since"] == NOW - timedelta(hours=24)
+    assert list_news_items(db_path)[0].id == "finnhub:fresh"
+    assert cursor.snapshot()[(ROLE_NEWS_SUPPLEMENT, "LITE")][1] == old
+    assert cursor.snapshot()[(ROLE_NEWS_SUPPLEMENT + ":recent", "LITE")][1] == NOW
+    assert first["supplement"]["status"] == "backfill"
+    # A fresh process must spend the next slot on the original pending gap.
+    now["value"] += timedelta(seconds=60)
+    resumed, _, _ = _service(tmp_path, primary=None, supplement=supplement, symbols=("LITE",), cursor_store=cursor, clock=lambda: now["value"])
+    asyncio.run(resumed.sync_once())
+    assert supplement.calls[1]["since"] == old - timedelta(minutes=10)
+    assert supplement.calls[1]["until"] < NOW - timedelta(days=20)
+    assert cursor.snapshot()[(ROLE_NEWS_SUPPLEMENT, "LITE")][1] == supplement.calls[1]["until"]
+    assert len(supplement.calls) == 2
+
+
+def test_recent_frontier_covers_long_rotation_and_cap_does_not_claim_complete(tmp_path):
+    now = {"value": NOW}
+    path = tmp_path / "collector-state.sqlite"
+    cursor = NewsCursorStore(path)
+    cursor.initialize()
+    old = NOW - timedelta(days=23)
+    cursor.record(ROLE_NEWS_SUPPLEMENT, "LITE", attempted_at=old, successful_until=old)
+    provider = StubSymbolProvider(name="finnhub", items=[])
+    service, _, _ = _service(tmp_path, primary=None, supplement=provider, symbols=("LITE",), cursor_store=cursor, clock=lambda: now["value"])
+    asyncio.run(service.sync_once())  # current window
+    now["value"] += timedelta(hours=2)
+    asyncio.run(service.sync_once())  # pending history
+    now["value"] += timedelta(hours=2)
+    asyncio.run(service.sync_once())  # current window resumes, not just latest hour
+    assert provider.calls[2]["since"] == NOW - timedelta(minutes=10)
+    assert provider.calls[2]["until"] == NOW + timedelta(hours=4)
+    frontier = cursor.snapshot()[(ROLE_NEWS_SUPPLEMENT + ":recent", "LITE")][1]
+    assert frontier == NOW + timedelta(hours=4)
+    now["value"] += timedelta(hours=2)
+    asyncio.run(service.sync_once())  # history
+    now["value"] += timedelta(hours=2)
+    provider.items = [_news(f"finnhub:dense-{i}", url=f"https://example.invalid/{i}") for i in range(20)]
+    result = asyncio.run(service.sync_once())  # capped current query
+    assert result["supplement"]["status"] == "limited"
+    assert cursor.snapshot()[(ROLE_NEWS_SUPPLEMENT + ":recent", "LITE")][1] == frontier

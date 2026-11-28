@@ -20,6 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import (
     catalyst_events,
+    editorial,
     health,
     incidents,
     move_events,
@@ -49,15 +50,20 @@ from app.providers.news_factory import (
     build_supplement_provider,
 )
 from app.providers.news_base import SymbolNewsProvider
+from app.providers.moomoo_news import MoomooSymbolNewsProvider
+from app.providers.sec_edgar import SecEdgarNewsProvider
 from app.services.hub import WsHub
 from app.services.incident_service import IncidentService
 from app.services.news_investigator import InvestigationService
+from app.services.news_cursor_store import NewsCursorStore
 from app.services.news_limiter import SearchGateway, SlidingWindowRateLimiter
 from app.services.pipeline import QuotePipeline
 from app.services.provider_status import (
     ROLE_FLASH,
     ROLE_NEWS_PRIMARY,
     ROLE_NEWS_SUPPLEMENT,
+    ROLE_NEWS_MOOMOO,
+    ROLE_NEWS_SEC,
     ROLE_QUOTE,
     ProviderStatusRegistry,
 )
@@ -203,16 +209,48 @@ def create_app(
             )
 
         # ---- M8.1：独立于 MoveEvent 的自选股新闻同步 ----
+        extras = {}
+        active_flash = flash_provider if (flash_provider is not None and flash_provider.name == 'wallstreetcn') else None
+        if active_flash is not None and news_cfg.watchlist_sync_enabled:
+            registry.register(ROLE_FLASH, active_flash.name, selected=True, configured=True,
+                              stale_after_seconds=float(news_cfg.alpaca_interval_seconds) * multiplier)
+        if cfg.moomoo_news_enabled and news_cfg.watchlist_sync_enabled:
+            moomoo_limiter = limiter or SlidingWindowRateLimiter(
+                rate=news_cfg.moomoo_requests_per_window,window_seconds=news_cfg.moomoo_window_seconds)
+            extras[ROLE_NEWS_MOOMOO] = MoomooSymbolNewsProvider(
+                host=cfg.moomoo_host,port=cfg.moomoo_port,
+                companies={symbol:str(detail.get('company') or '') for symbol,detail in watchlist_cfg.symbol_details.items()},
+                person_aliases={symbol:detail.get('person_aliases',[]) for symbol,detail in watchlist_cfg.symbol_details.items()},
+                limiter=moomoo_limiter)
+            registry.register(ROLE_NEWS_MOOMOO,'moomoo',selected=True,configured=True,
+                stale_after_seconds=float(news_cfg.alpaca_interval_seconds)*multiplier)
+        if cfg.sec_edgar_enabled and news_cfg.watchlist_sync_enabled:
+            extras[ROLE_NEWS_SEC] = SecEdgarNewsProvider(
+                contact_email=cfg.sec_contact_email,
+                cache_path=cfg.database_path.parent / 'sec-company-tickers.json',
+                timeout_seconds=news_cfg.provider_timeout_seconds,
+                response_max_bytes=news_cfg.response_max_bytes,
+            )
+            registry.register(ROLE_NEWS_SEC,'sec_edgar',selected=True,
+                              configured=extras[ROLE_NEWS_SEC].configured,
+                              stale_after_seconds=float(news_cfg.alpaca_interval_seconds)*multiplier)
         sync_service = WatchlistNewsSyncService(
             config=news_cfg,
             mode=mode,
             primary=search_provider,
             supplement=supplement_provider,
+            flash=active_flash,
+            extra_providers=extras,
             watchlist_symbols=watchlist_symbols,
             db_path=cfg.database_path,
             registry=registry,
             hub=hub,
             session_resolver=None,  # 项目无可靠交易日历 → UNKNOWN → 单一保守周期
+            cursor_store=(
+                NewsCursorStore(cfg.collector_state_path)
+                if cfg.collector_state_path is not None and news_cfg.watchlist_sync_enabled
+                else None
+            ),
         )
 
         # ---- M7：Incident / CatalystEvent 聚合（additive；旧表与旧 API 全部保留） ----
@@ -273,6 +311,18 @@ def create_app(
 
         await news_service.start()
         await sync_service.start()
+        catchup = None
+        # Disabled unless an explicit bounded local authorization file is supplied.
+        import os
+        if os.environ.get("MNR_CATCHUP_ACTIVATION"):
+            from pathlib import Path
+            from app.catchup.lifecycle import CatchupLifecycle
+            try:
+                catchup = CatchupLifecycle(sync_service, cfg.config_dir,
+                                          Path(os.environ["MNR_CATCHUP_ACTIVATION"]))
+                catchup.start()
+            except Exception as exc:
+                logger.warning("catchup startup isolated: %s", type(exc).__name__)
         pipeline.start()
         pipeline.move_event_sink = _on_move_event
         logger.info(
@@ -287,6 +337,11 @@ def create_app(
         try:
             yield
         finally:
+            if catchup is not None:
+                try:
+                    await catchup.stop()
+                except Exception as exc:
+                    logger.warning("catchup shutdown isolated: %s", type(exc).__name__)
             pipeline.move_event_sink = None
             await pipeline.stop()
             await sync_service.stop()
@@ -320,6 +375,7 @@ def create_app(
     application.include_router(incidents.router, prefix=cfg.api_prefix)
     application.include_router(catalyst_events.router, prefix=cfg.api_prefix)
     application.include_router(ws.router)
+    application.include_router(editorial.router)
     return application
 
 

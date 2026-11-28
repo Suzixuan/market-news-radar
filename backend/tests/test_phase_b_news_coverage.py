@@ -1,6 +1,7 @@
 """Phase B 回归：新闻覆盖公平性 / identity relation union / coverage API（离线表驱动）。
 
-覆盖新闻覆盖公平性与覆盖率 API 的离线表驱动案例 A–J：
+对应 `NEWS_COVERAGE_CONTRACT.md`（0.9.1）与 PM 核心框架提交 `973e4fa`，覆盖任务包
+`D_TASK_PHASE_B_COVERAGE_TESTS_UI.md`「必需测试」A–J：
 
 - A `test_a_per_symbol_budget_prevents_global_query_starvation`（含 provider 层同口径）
 - B `test_b_relation_coverage_is_query_order_independent`
@@ -751,7 +752,7 @@ def test_g_mock_and_cloud_paths_keep_working_without_opend(tmp_path) -> None:
     mock_app, _db = _started_app(tmp_path / "mock")
     with TestClient(mock_app) as client:
         health = client.get("/api/health").json()
-        assert health["version"] == "0.11.0"
+        assert health["version"] == "0.12.0"
         status = client.get("/api/news-provider-status").json()
         assert status["mode"] == "mock"
         assert all(entry["provider"] != "moomoo" for entry in status["providers"])

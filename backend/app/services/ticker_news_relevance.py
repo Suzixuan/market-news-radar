@@ -87,7 +87,9 @@ class TickerNewsRelevanceService:
             return RelevanceResult("BROAD", "行业或市场背景新闻")
 
         if summary_target:
-            return RelevanceResult("DIRECT", "摘要开头明确以目标公司为主体")
+            if self.subject_evidence(item, target):
+                return RelevanceResult("DIRECT", "摘要有目标公司自身具体变化的主谓证据")
+            return RelevanceResult("IRRELEVANT", "摘要仅提及目标或表现对照，没有自身具体变化证据")
 
         if self._is_broad_context(headline, summary):
             return RelevanceResult("BROAD", "行业或市场背景新闻")
@@ -95,6 +97,38 @@ class TickerNewsRelevanceService:
         if target in {value.upper() for value in item.related_symbols}:
             return RelevanceResult("IRRELEVANT", "仅有 provider ticker relation，正文无可见主体证据")
         return RelevanceResult("IRRELEVANT", "没有目标 ticker 的可证明关联")
+
+    def subject_evidence(self, item: NewsItem, symbol: str) -> str | None:
+        """Require an explicit company action, not a price-comparison mention."""
+        aliases, _ = self._aliases(symbol)
+        names = "|".join(re.escape(v) for v in [symbol, *aliases] if v)
+        action = (r"(?:announc(?:es|ed)|launch(?:es|ed)|introduc(?:es|ed)|"
+                  r"report(?:s|ed)|cut(?:s)?|rais(?:es|ed)|recall(?:s|ed)|"
+                  r"sign(?:s|ed)|win(?:s)?|won|receiv(?:es|ed)|reduc(?:es|ed)|"
+                  r"expand(?:s|ed)|delay(?:s|ed)|secur(?:es|ed)|cancel(?:s|led))\b")
+        pattern = rf"(?<![a-z0-9])(?:{names})(?![a-z0-9])\s+(?:(?:has|had|just|today)\s+)*{action}"
+        for sentence in re.split(r"(?<=[.!?])\s+", item.raw_text or ""):
+            if re.search(pattern, sentence, re.I):
+                return sentence
+        return None
+
+    def content_evidence(self, item: NewsItem, symbol: str) -> tuple[str, str] | None:
+        """Evidence for editorial display; raw/peer relations never suffice."""
+        result = self.classify(item, symbol)
+        aliases, _ = self._aliases(symbol)
+        if re.search(r"\b(?:dow|nasdaq|market roundup|market wrap)\b", item.title, re.I):
+            # A market wrap's ticker roll-call is not per-company evidence.
+            specific = self.subject_evidence(item, symbol)
+            return ("raw_text", specific) if specific else None
+        # Bare ticker evidence preserves case: ordinary 'be'/'now' is not a company.
+        named_in_title = self._matches_any(item.title, aliases) or bool(re.search(rf"(?<![A-Za-z0-9]){re.escape(symbol)}(?![A-Za-z0-9])", item.title))
+        if result.classification in {"DIRECT", "RELATED"} and named_in_title:
+            return "title", item.title
+        evidence = self.subject_evidence(item, symbol)
+        named_in_summary = self._matches_any(evidence or "", aliases) or bool(re.search(rf"(?<![A-Za-z0-9]){re.escape(symbol)}(?![A-Za-z0-9])", evidence or ""))
+        if evidence and named_in_summary and result.classification == "DIRECT":
+            return "raw_text", evidence
+        return None
 
     def _aliases(self, symbol: str) -> tuple[list[str], list[str]]:
         details = self.watchlist.symbol_details.get(symbol, {})
