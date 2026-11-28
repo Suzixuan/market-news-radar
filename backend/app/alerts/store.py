@@ -1946,8 +1946,15 @@ class AlertStore:
                        model: str | None = None, input_tokens: int = 0,
                        output_tokens: int = 0, latency_ms: int | None = None,
                        error_code: str | None = None, http_status: int | None = None,
-                       request_key: str | None = None, at_utc: str | None = None) -> None:
-        """Append one AI call record. Never raises into the worker."""
+                       request_key: str | None = None, at_utc: str | None = None,
+                       detail: str | None = None, **extra: object) -> None:
+        """Append one AI call record. Never raises into the worker.
+
+        `detail` and any `**extra` keyword are accepted on purpose: the review path
+        passes diagnostic text, and a strict signature once made every review log line
+        fail with TypeError that a bare `except` swallowed — the whole review column went
+        missing while the calls were billed (2026-11-27).
+        """
         try:
             with self.connect() as conn:
                 conn.execute(

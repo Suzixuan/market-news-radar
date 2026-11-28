@@ -734,6 +734,22 @@ class AlertWorker:
                     'action': 'SILENT',
                     'reason_if_not_pushed': 'duplicate_recent_event:' + duplicate_of,
                 })
+        # Final evidence gate: the source text must support the specific fact we are about
+        # to publish. This is the check that was missing when a 0-character moomoo body
+        # produced a BREAKING notice whose own fact text admitted "正文为空" (2026-11-27).
+        if decision.action in {'BREAKING', 'MATERIAL_UPDATE'}:
+            try:
+                from app.alerts.evidence_gate import source_supports_decision
+                allowed, gate_reason = source_supports_decision(item, decision)
+                if not allowed:
+                    decision = decision.model_copy(update={
+                        'action': 'REVIEW_PENDING',
+                        'reason_if_not_pushed': 'evidence_gate:' + gate_reason,
+                    })
+                    logging.getLogger(__name__).info(
+                        'evidence gate parked %s: %s', item.id[:44], gate_reason)
+            except Exception:
+                logging.getLogger(__name__).info('evidence gate skipped; decision unchanged')
         if decision.action in {'BREAKING','MATERIAL_UPDATE'} and self._recovery_time_state(item)=='unknown':
             # Do not widen the user's one-time history exclusion, or falsely archive
             # a potentially new fact. A precise source update can resolve this gap.
