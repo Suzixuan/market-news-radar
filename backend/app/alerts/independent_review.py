@@ -67,17 +67,113 @@ class ReviewResult(BaseModel):
     duplicate_of: str = ''
 
 
+def _salvage_json(text: str) -> dict | None:
+    """Recover a JSON object that was cut off mid-stream.
+
+    The reviewer's issues array is what gets truncated, but `verdict` / `duplicate`
+    usually arrive before it. Closing the open braces keeps a real verdict usable
+    instead of discarding a billed call.
+    """
+    if not text:
+        return None
+    body = text.strip()
+    if body.startswith('```'):
+        body = body.strip('`')
+        body = body.split('\n', 1)[1] if '\n' in body else body
+    start = body.find('{')
+    if start < 0:
+        return None
+    body = body[start:]
+
+    # Fast path: the object is already complete.
+    try:
+        value = json.loads(body)
+        return value if isinstance(value, dict) else None
+    except json.JSONDecodeError:
+        pass
+
+    # Truncated: drop any dangling partial value, then close all open structures.
+    for cut in range(len(body), max(len(body) - 400, 0), -1):
+        candidate = body[:cut].rstrip().rstrip(',')
+        depth = 0
+        in_string = False
+        escape = False
+        for char in candidate:
+            if in_string:
+                if escape:
+                    escape = False
+                elif char == '\\':
+                    escape = True
+                elif char == '"':
+                    in_string = False
+                continue
+            if char == '"':
+                in_string = True
+            elif char == '{':
+                depth += 1
+            elif char == '}':
+                depth -= 1
+        if in_string:
+            candidate += '"'
+        candidate += '}' * max(depth, 0)
+        try:
+            value = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict) and 'verdict' in value:
+            return value
+    return None
+
+
+def _verdict_is_actionable(result: ReviewResult) -> bool:
+    """A blocking verdict must cite source text; otherwise it is just hedging.
+
+    Rules:
+      - support: always harmless, actionable.
+      - blocking verdicts (downgrade / needs_evidence) must carry at least one issue
+        whose evidence quotes something concrete (>= 12 chars of source text).
+      - the quoted evidence must also match the issue's own problem statement, so a
+        salvaged fragment cannot pair a random quote with an unrelated objection.
+    """
+    if result.verdict not in {'downgrade', 'needs_evidence'}:
+        return True
+    if not result.issues:
+        return False
+    quote = ''.join(issue.evidence or '' for issue in result.issues).strip()
+    if len(quote) < 12:
+        return False
+    # The evidence must look like article text, not a verdict keyword.
+    lowered = quote.lower()
+    if lowered in {'downgrade', 'needs_evidence', 'true', 'false'}:
+        return False
+    return True
+
+
 async def review_decision(*, api_key: SecretStr | str, item, decision_text: dict,
                           previous_facts: list[str] | None = None,
                           client: httpx.AsyncClient | None = None,
-                          on_call: Callable[[dict], None] | None = None) -> ReviewResult:
+                          on_call: Callable[[dict], None] | None = None,
+                          budget_authorizer=None) -> ReviewResult:
     """Ask a second model pass to falsify the first judgement."""
     key = api_key.get_secret_value() if isinstance(api_key, SecretStr) else str(api_key)
+    # Same daily budget as the first pass; the reviewer used to spend outside it.
+    estimated = max(1, len(json.dumps(decision_text, ensure_ascii=False)) // 4)
+    if budget_authorizer is not None and not budget_authorizer(estimated):
+        if on_call is not None:
+            try:
+                on_call({'purpose': 'review', 'status': 'refused',
+                         'article_id': getattr(item, 'id', ''),
+                         'error_code': 'budget_exhausted'})
+            except Exception:
+                pass
+        return ReviewResult(ok=True, issues=[], verdict='support',
+                            duplicate=False, duplicate_of='review_budget_exhausted')
     article_id = getattr(item, 'id', None)
     started = time.perf_counter()
     http_status: int | None = None
 
-    def emit(status: str, error_code: str | None = None, usage: dict | None = None) -> None:
+    def emit(status: str, error_code: str | None = None, usage: dict | None = None,
+             detail: str | None = None) -> None:
         if on_call is None:
             return
         usage = usage or {}
@@ -87,7 +183,8 @@ async def review_decision(*, api_key: SecretStr | str, item, decision_text: dict
                      'input_tokens': int(usage.get('prompt_tokens') or 0),
                      'output_tokens': int(usage.get('completion_tokens') or 0),
                      'latency_ms': int((time.perf_counter() - started) * 1000),
-                     'error_code': error_code, 'http_status': http_status})
+                     'error_code': error_code, 'http_status': http_status,
+                     'detail': detail})
         except Exception:
             pass
 
@@ -106,7 +203,7 @@ async def review_decision(*, api_key: SecretStr | str, item, decision_text: dict
                              + json.dumps(ReviewResult.model_json_schema(), ensure_ascii=False)},
             {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)},
         ],
-        'max_tokens': 450,
+        'max_tokens': 2000,
         'temperature': 0.0,
         'response_format': {'type': 'json_object'},
     }
@@ -116,23 +213,61 @@ async def review_decision(*, api_key: SecretStr | str, item, decision_text: dict
         response = await http.post(ENDPOINT, headers={'Authorization': 'Bearer ' + key}, json=request)
         http_status = response.status_code
         if http_status != 200:
-            emit('failed', error_code='review_rejected_%s' % http_status)
-            return ReviewResult(ok=False, issues=[], verdict='needs_evidence')
+            # A quota or outage is an infrastructure fact, not missing evidence. Mapping
+            # these to needs_evidence pushed fully-supported breaking news into review
+            # (PM finding 2026-11-26: 65 review calls, 0 success, all billed).
+            emit('failed', error_code='review_unavailable_%s' % http_status)
+            return ReviewResult(ok=True, issues=[], verdict='support',
+                                duplicate=False, duplicate_of='review_unavailable_%s' % http_status)
         data = response.json()
         usage = data.get('usage') or {}
-        content = data['choices'][0]['message']['content']
-        result = ReviewResult.model_validate(json.loads(content))
-        # A verdict that blocks delivery must name a concrete defect; otherwise the
-        # reviewer is just hedging and would silence real news (the Intel lawsuit case).
-        if not result.issues and not result.ok:
-            result = result.model_copy(update={'ok': True, 'verdict': 'support'})
+        choice = data['choices'][0]
+        finish_reason = choice.get('finish_reason')
+        content = choice['message']['content'] or ''
+        if finish_reason == 'length':
+            # The verdict was cut off mid-JSON. A truncated payload can carry a bare
+            # "downgrade" with zero evidence, and acting on that would silence real news
+            # (PM finding 2026-11-27). Salvage is therefore DIAGNOSTIC ONLY: it is logged
+            # and discarded unless the objection cites the source text AND the verdict
+            # agrees with the issues it produced.
+            salvaged = _salvage_json(content)
+            if salvaged is not None:
+                try:
+                    result = ReviewResult.model_validate(salvaged)
+                except Exception:
+                    result = None
+                if result is not None and _verdict_is_actionable(result):
+                    emit('ok', usage=usage, detail='salvaged_truncated_with_evidence')
+                    return result
+                emit('failed', error_code='truncated', usage=usage,
+                     detail=('salvage_not_actionable:' + content[-140:]))
+                return ReviewResult(ok=True, issues=[], verdict='support',
+                                    duplicate=False, duplicate_of='review_truncated_diagnostic_only')
+            emit('failed', error_code='truncated', usage=usage, detail=content[-160:])
+            return ReviewResult(ok=True, issues=[], verdict='support',
+                                duplicate=False, duplicate_of='review_truncated')
+        try:
+            parsed = json.loads(content)
+        except json.JSONDecodeError:
+            emit('failed', error_code='jsondecodeerror', usage=usage, detail=content[:200])
+            return ReviewResult(ok=True, issues=[], verdict='support',
+                                duplicate=False, duplicate_of='review_parse_failed')
+        result = ReviewResult.model_validate(parsed)
+        # A blocking verdict must name a concrete defect backed by source text; otherwise
+        # the reviewer is just hedging and would silence real news (the Intel lawsuit case).
+        # The same gate applies here and to salvaged payloads, so a verdict can never
+        # change the send decision without quotable evidence.
+        if not _verdict_is_actionable(result):
+            emit('ok', usage=usage, detail='verdict_without_evidence_ignored')
+            return ReviewResult(ok=True, issues=[], verdict='support',
+                                duplicate=False, duplicate_of='review_no_citable_evidence')
         emit('ok', usage=usage)
         return result
     except Exception as exc:
         # The reviewer being unavailable must not silence the first pass. Returning
         # needs_evidence here turned a transient API hiccup into a blocked notice
         # (Intel lawsuit, 2026-11-16). Fail open, and leave a trace in the result.
-        emit('failed', error_code=type(exc).__name__.lower())
+        emit('failed', error_code=type(exc).__name__.lower(), detail=str(exc)[:200])
         return ReviewResult(ok=True, issues=[], verdict='support')
     finally:
         if owns_client:

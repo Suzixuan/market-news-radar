@@ -10,6 +10,7 @@ from app.providers.finnhub_news import FinnhubNewsProvider
 from app.providers.mock_news import MockFlashNewsProvider, MockNewsProvider
 from app.providers.moomoo_news import MoomooNewsProvider
 from app.providers.news_base import FlashNewsProvider, NewsProvider
+from app.providers.sina_finance import SinaFinanceProvider
 from app.providers.wallstreetcn import WallstreetCNProvider
 
 
@@ -85,9 +86,17 @@ def build_flash_provider(
             response_max_bytes=news_config.response_max_bytes,
             cache_ttl_seconds=news_config.alpaca_interval_seconds,
         )
+    if choice == "sina_finance":
+        # Chinese flash feed that actually carries article bodies; moomoo only has
+        # headlines, which is why its pending rows never gained evidence.
+        return SinaFinanceProvider(
+            timeout=news_config.provider_timeout_seconds,
+            fetch_bodies=True,
+            max_items=int(getattr(news_config, 'sina_max_items', 40) or 40),
+        )
     raise ValueError(
         f"未知 flash_news_provider: {settings.flash_news_provider}"
-        "（可选 mock|wallstreetcn|disabled）"
+        "（可选 mock|wallstreetcn|sina_finance|disabled）"
     )
 
 

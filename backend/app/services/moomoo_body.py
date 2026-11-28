@@ -1,153 +1,247 @@
-"""Recover article bodies for title-only moomoo rows.
-
-Two tiers, cheapest first:
-  A. cross-source: match the same story already stored from finnhub/alpaca/wallstreetcn
-  B. fetch the public moomoo article page (rate limited, capped retries, cached)
-
-Failures degrade to the original title-only item; nothing here raises into the worker.
-"""
+"""Bounded evidence recovery for title-only Moomoo articles."""
 
 from __future__ import annotations
 
 import asyncio
-import html as html_module
-import json
-import logging
 import re
 import sqlite3
 import time
+from collections import OrderedDict
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 
-logger = logging.getLogger('mnr.services.moomoo_body')
-
-STOP = set('the a an of for to in on at and or with by from as is are was were be been it its this that '
-           'says said report reports new'.split())
-
-MIN_SIMILARITY = 0.55
-CROSS_WINDOW_HOURS = 6
-MAX_BODY_CHARS = 1800
-FETCH_TIMEOUT = 20
-FETCH_MIN_GAP_SECONDS = 1.0
-FETCH_MAX_ATTEMPTS = 2
-
-_cache: dict[str, str | None] = {}
-_last_fetch = 0.0
-_lock = asyncio.Lock()
+MOOMOO_HOST = 'www.moomoo.com'
+ARTICLE_PATH = re.compile(r'/(?:hans/)?news/post/[0-9]+/?')
+FETCH_TIMEOUT = 8.0
+FETCH_MIN_GAP = 1.0
+MAX_RESPONSE_BYTES = 512 * 1024
+MAX_TEXT_CHARS = 1800
+RETRY_AFTER_SECONDS = 180
+SUCCESS_CACHE_SECONDS = 900
+CACHE_LIMIT = 256
+CROSS_WINDOW = timedelta(hours=6)
 
 
-def _tokens(text: str) -> set[str]:
-    return {w.lower() for w in re.findall(r'[A-Za-z0-9]{3,}', text or '') if w.lower() not in STOP}
+@dataclass(frozen=True)
+class PageEvidence:
+    status: str
+    text: str | None = None
+    http_status: int | None = None
+    truncated: bool = False
+    retry_after_utc: str | None = None
 
 
-def similarity(a: str, b: str) -> float:
-    ta, tb = _tokens(a), _tokens(b)
-    if not ta or not tb:
-        return 0.0
-    return len(ta & tb) / len(ta | tb)
+_cache: OrderedDict[tuple[str, str], tuple[float, PageEvidence]] = OrderedDict()
+_fetch_lock = asyncio.Lock()
+_last_fetch = -FETCH_MIN_GAP
 
 
-def find_cross_source_body(item, db_path: Path, *, window_hours: int = CROSS_WINDOW_HOURS) -> tuple[str, str] | None:
-    """Return (body, provider) of the closest same-story article from another provider."""
-    published = item.published_at_utc
-    if published.tzinfo is None:
-        published = published.replace(tzinfo=timezone.utc)
-    lo = (published - timedelta(hours=window_hours)).isoformat()
-    hi = (published + timedelta(hours=window_hours)).isoformat()
+def _article_url(url: str | None) -> str | None:
     try:
-        with sqlite3.connect(Path(db_path).as_uri() + '?mode=ro', uri=True) as db:
-            db.row_factory = sqlite3.Row
-            rows = db.execute(
-                "SELECT provider,title,raw_text FROM news_items "
-                "WHERE provider!='moomoo' AND raw_text IS NOT NULL AND trim(raw_text)!='' "
-                "AND published_at_utc BETWEEN ? AND ? LIMIT 400", (lo, hi)).fetchall()
-    except sqlite3.Error:
-        return None
-    best, best_score = None, 0.0
-    for row in rows:
-        score = similarity(item.title, row['title'])
-        if score > best_score:
-            best, best_score = row, score
-    if best is None or best_score < MIN_SIMILARITY:
-        return None
-    body = re.sub(r'\s+', ' ', best['raw_text'] or '').strip()[:MAX_BODY_CHARS]
-    if len(body) < 80:
-        return None
-    return body, best['provider']
-
-
-def _extract_from_html(html: str) -> str | None:
-    """moomoo article pages are SSR without a public body field.
-
-    The reliable payload is the meta description (a 100-200 char summary that names
-    the issuer, action and often the amount). Fall back to og:description, then to
-    the first real <article> paragraph; never return site navigation chrome.
-    """
-    for pattern in (
-        r'<meta[^>]+name="description"[^>]+content="([^"]+)"',
-        r'<meta[^>]+property="og:description"[^>]+content="([^"]+)"',
-    ):
-        match = re.search(pattern, html, re.I)
-        if match:
-            text = html_module.unescape(match.group(1)).strip()
-            text = re.sub(r'\s+', ' ', text)
-            if len(text) >= 60:
-                return text[:MAX_BODY_CHARS]
-    article = re.search(r'<article[^>]*>(.*?)</article>', html, re.S)
-    if article:
-        text = ' '.join(re.sub(r'<[^>]+>', ' ', p) for p in re.findall(r'<p[^>]*>(.*?)</p>', article.group(1), re.S))
-        text = re.sub(r'\s+', ' ', html_module.unescape(text)).strip()
-        if len(text) >= 120:
-            return text[:MAX_BODY_CHARS]
+        parsed = urlsplit(url or '')
+        if (parsed.scheme == 'https' and parsed.hostname == MOOMOO_HOST
+                and parsed.username is None and parsed.password is None
+                and parsed.port in {None, 443} and ARTICLE_PATH.fullmatch(parsed.path)):
+            return f'https://{MOOMOO_HOST}{parsed.path.rstrip("/")}'
+    except ValueError:
+        pass
     return None
 
 
-async def fetch_moomoo_body(url: str | None) -> str | None:
-    """Fetch and cache a public moomoo article body. Never raises."""
-    if not url or 'moomoo.com/news' not in url:
-        return None
-    if url in _cache:
-        return _cache[url]
+def _normalized(text: str) -> str:
+    return ' '.join(re.sub(r'[\W_]+', ' ', text.casefold()).split())
+
+
+class ArticlePage(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.metadata: dict[str, str] = {}
+        self.title_parts: list[str] = []
+        self.paragraphs: list[str] = []
+        self._in_title = False
+        self._article_depth = 0
+        self._ignore_depth = 0
+        self._paragraph_parts: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in {'script', 'style'}:
+            self._ignore_depth += 1
+        elif tag == 'title':
+            self._in_title = True
+        elif tag == 'article':
+            self._article_depth += 1
+        elif tag == 'p' and self._article_depth:
+            self._paragraph_parts = []
+        elif tag == 'meta':
+            attributes = dict(attrs)
+            key = attributes.get('property') or attributes.get('name')
+            value = attributes.get('content')
+            if key and value:
+                self.metadata.setdefault(key.casefold(), value)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in {'script', 'style'}:
+            self._ignore_depth = max(0, self._ignore_depth - 1)
+        elif tag == 'title':
+            self._in_title = False
+        elif tag == 'article':
+            self._article_depth = max(0, self._article_depth - 1)
+        elif tag == 'p' and self._paragraph_parts is not None:
+            paragraph = ' '.join(''.join(self._paragraph_parts).split())
+            if paragraph:
+                self.paragraphs.append(paragraph)
+            self._paragraph_parts = None
+
+    def handle_data(self, data: str) -> None:
+        if self._ignore_depth:
+            return
+        if self._in_title:
+            self.title_parts.append(data)
+        if self._paragraph_parts is not None:
+            self._paragraph_parts.append(data)
+
+
+def _page_evidence(html: str, expected_title: str) -> PageEvidence:
+    page = ArticlePage()
+    page.feed(html)
+    page.close()
+    title = _normalized(expected_title)
+    page_titles = (page.metadata.get('og:title', ''), ''.join(page.title_parts))
+    matching_title = title and any(
+        f' {title} ' in f' {_normalized(candidate)} ' for candidate in page_titles)
+    if matching_title:
+        article = '\n'.join(page.paragraphs).strip()
+        if len(article) >= 120 and _normalized(article) != title:
+            return PageEvidence('article_text', article[:MAX_TEXT_CHARS], 200, len(article) > MAX_TEXT_CHARS)
+        for key in ('og:description', 'description'):
+            summary = ' '.join(page.metadata.get(key, '').split())
+            normalized_summary = _normalized(summary)
+            if (len(summary) >= 60 and normalized_summary != title
+                    and not normalized_summary.startswith(('moomoo is a', 'moomoo is an', 'download moomoo'))):
+                return PageEvidence('summary', summary[:MAX_TEXT_CHARS], 200, len(summary) > MAX_TEXT_CHARS)
+    if re.search(r'(?:enable|turn on) javascript.{0,100}(?:continue|view|run|access|work)'
+                 r'|javascript is required', html, re.I):
+        return PageEvidence('javascript_gate', http_status=200)
+    return PageEvidence('no_content' if matching_title else 'source_mismatch', http_status=200)
+
+
+async def _request_page(client: httpx.AsyncClient, url: str, title: str) -> PageEvidence:
     global _last_fetch
-    async with _lock:
-        wait = FETCH_MIN_GAP_SECONDS - (time.monotonic() - _last_fetch)
+    async with _fetch_lock:
+        wait = FETCH_MIN_GAP - (time.monotonic() - _last_fetch)
         if wait > 0:
             await asyncio.sleep(wait)
         _last_fetch = time.monotonic()
-    body = None
-    for attempt in range(FETCH_MAX_ATTEMPTS):
-        try:
-            async with httpx.AsyncClient(timeout=FETCH_TIMEOUT, follow_redirects=True,
-                                         headers={'User-Agent': 'Mozilla/5.0'}) as client:
-                response = await client.get(url)
-            if response.status_code == 200:
-                body = _extract_from_html(response.text)
-                if body:
-                    break
-        except Exception as exc:  # network / TLS / proxy抖动
-            logger.info('moomoo page fetch attempt %s failed: %s', attempt + 1, type(exc).__name__)
-            await asyncio.sleep(0.8 * (attempt + 1))
-    _cache[url] = body
-    return body
+
+    async with client.stream('GET', url, follow_redirects=False, timeout=FETCH_TIMEOUT) as response:
+        status = response.status_code
+        if 300 <= status < 400:
+            return PageEvidence('redirect_blocked', http_status=status)
+        if status != 200:
+            return PageEvidence('http_error', http_status=status)
+        mime = response.headers.get('content-type', '').split(';', 1)[0].strip().lower()
+        if mime not in {'text/html', 'application/xhtml+xml'}:
+            return PageEvidence('invalid_content_type', http_status=status)
+        length = response.headers.get('content-length', '')
+        if length.isascii() and length.isdecimal() and len(length) <= 20 and int(length) > MAX_RESPONSE_BYTES:
+            return PageEvidence('response_too_large', http_status=status)
+        body = bytearray()
+        async for chunk in response.aiter_bytes(chunk_size=16384):
+            if len(body) + len(chunk) > MAX_RESPONSE_BYTES:
+                return PageEvidence('response_too_large', http_status=status)
+            body.extend(chunk)
+        return _page_evidence(body.decode(response.encoding or 'utf-8', errors='replace'), title)
+
+
+async def fetch_moomoo_body(url: str, title: str, *, client: httpx.AsyncClient | None = None) -> PageEvidence:
+    """Read a known article URL with a bounded response and no redirects."""
+    canonical = _article_url(url)
+    if not canonical:
+        return PageEvidence('blocked_url')
+    cache_key = (canonical, _normalized(title))
+    if cached := _cache.get(cache_key):
+        expires, result = cached
+        if expires > time.monotonic():
+            _cache.move_to_end(cache_key)
+            return result
+        del _cache[cache_key]
+
+    async def fetch() -> PageEvidence:
+        if client is not None:
+            return await _request_page(client, canonical, title)
+        async with httpx.AsyncClient(headers={'Accept': 'text/html, application/xhtml+xml'}) as owned:
+            return await _request_page(owned, canonical, title)
+
+    try:
+        result = await asyncio.wait_for(fetch(), timeout=FETCH_TIMEOUT)
+    except (TimeoutError, httpx.TimeoutException):
+        result = PageEvidence('timeout')
+    except httpx.HTTPError:
+        result = PageEvidence('transport_error')
+    except (LookupError, ValueError):
+        result = PageEvidence('parse_error')
+
+    ttl = SUCCESS_CACHE_SECONDS if result.text else RETRY_AFTER_SECONDS
+    if not result.text:
+        retry_at = datetime.now(timezone.utc) + timedelta(seconds=ttl)
+        result = replace(result, retry_after_utc=retry_at.isoformat())
+    _cache[cache_key] = (time.monotonic() + ttl, result)
+    while len(_cache) > CACHE_LIMIT:
+        _cache.popitem(last=False)
+    return result
+
+
+def _matching_local_article(item, db_path: Path) -> dict | None:
+    """Keep a matching local article as independent evidence with its own ID and URL."""
+    anchor = item.published_at_utc
+    if item.provider_metadata.get('published_time_precision') == 'date':
+        anchor = item.persisted_at_utc or item.fetched_at_utc
+    try:
+        with sqlite3.connect(Path(db_path).resolve().as_uri() + '?mode=ro', uri=True) as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute(
+                """SELECT id, provider, source, url FROM news_items
+                   WHERE provider!='moomoo' AND published_at_utc BETWEEN ? AND ?
+                     AND normalized_title=? AND raw_text IS NOT NULL AND trim(raw_text)!=''
+                     AND url LIKE 'https://%'
+                   ORDER BY published_at_utc DESC LIMIT 1""",
+                ((anchor - CROSS_WINDOW).isoformat(), (anchor + CROSS_WINDOW).isoformat(),
+                 item.normalized_title),
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+    return dict(row) if row else None
 
 
 async def enrich_title_only(item, db_path: Path):
-    """Return an item with recovered body text when possible; otherwise the original."""
-    if item.raw_text and item.raw_text.strip():
+    """Return a Moomoo row with attributed evidence or a reason for missing content."""
+    if item.provider != 'moomoo' or (item.raw_text or '').strip():
         return item
-    if item.provider != 'moomoo':
-        return item
-    recovered = find_cross_source_body(item, db_path)
-    if recovered:
-        body, provider = recovered
-        meta = dict(item.provider_metadata or {})
-        meta['body_recovered_from'] = f'cross_source:{provider}'
-        return item.model_copy(update={'raw_text': body, 'provider_metadata': meta})
-    body = await fetch_moomoo_body(item.url)
-    if body:
-        meta = dict(item.provider_metadata or {})
-        meta['body_recovered_from'] = 'moomoo_web'
-        return item.model_copy(update={'raw_text': body, 'provider_metadata': meta})
-    return item
+
+    canonical = _article_url(item.url)
+    result = await fetch_moomoo_body(canonical, item.title) if canonical else PageEvidence('blocked_url')
+    probe = {
+        'url': item.url,
+        'fetched_url': canonical,
+        'content_status': result.status,
+        'evidence_level': {'article_text': 'full', 'summary': 'lead'}.get(result.status, 'none'),
+    }
+    if result.http_status is not None:
+        probe['http_status'] = result.http_status
+    if result.truncated:
+        probe['text_truncated'] = True
+    if result.text is None:
+        if result.retry_after_utc:
+            probe['retry_after_utc'] = result.retry_after_utc
+        if candidate := _matching_local_article(item, db_path):
+            probe['candidate_evidence'] = candidate
+
+    metadata = {**item.provider_metadata, 'mnr_content_probe': probe}
+    if result.text:
+        metadata['body_recovered_from'] = 'moomoo_web'
+    return item.model_copy(update={'raw_text': result.text, 'provider_metadata': metadata})

@@ -434,10 +434,18 @@ def upsert_news_items(db_path: Path, items: list[NewsItem]) -> int:
     conn = connect(db_path)
     written = 0
     persisted_now = utc_now_iso()
+    preserve_body = """(
+        excluded.provider = 'moomoo' AND (excluded.raw_text IS NULL OR trim(excluded.raw_text) = '')
+        AND news_items.source = excluded.source AND news_items.title = excluded.title
+        AND news_items.url = excluded.url
+        AND (excluded.source_updated_at_utc IS NULL
+             OR excluded.source_updated_at_utc IS news_items.source_updated_at_utc)
+        AND json_extract(news_items.provider_metadata, '$.mnr_content_probe.evidence_level') = 'full'
+    )"""
     try:
         for item in items:
             conn.execute(
-                """INSERT INTO news_items (
+                f"""INSERT INTO news_items (
                        id, provider, provider_id, source, title, normalized_title,
                        url, published_at_utc, source_time_raw, related_symbols,
                        category, raw_text, fetched_at_utc, source_updated_at_utc,
@@ -452,16 +460,20 @@ def upsert_news_items(db_path: Path, items: list[NewsItem]) -> int:
                        url=excluded.url,
                        related_symbols=excluded.related_symbols,
                        category=excluded.category,
-                       raw_text=excluded.raw_text,
+                       raw_text=CASE WHEN {preserve_body} THEN news_items.raw_text ELSE excluded.raw_text END,
                        source_updated_at_utc=excluded.source_updated_at_utc,
                        provider_received_at_utc=COALESCE(news_items.provider_received_at_utc, excluded.provider_received_at_utc),
-                       content_version=excluded.content_version,
+                       content_version=CASE WHEN {preserve_body} THEN news_items.content_version
+                                            ELSE excluded.content_version END,
                        query_symbols=excluded.query_symbols,
                        company_name_evidence=excluded.company_name_evidence,
                        official_source=excluded.official_source,
                        filing_type=excluded.filing_type,
                        accession_number=excluded.accession_number,
-                       provider_metadata=excluded.provider_metadata
+                       provider_metadata=CASE WHEN {preserve_body} THEN json_set(
+                           excluded.provider_metadata, '$.mnr_content_probe',
+                           json_extract(news_items.provider_metadata, '$.mnr_content_probe'))
+                           ELSE excluded.provider_metadata END
                 """,
                 (
                     item.id,
@@ -495,6 +507,39 @@ def upsert_news_items(db_path: Path, items: list[NewsItem]) -> int:
     finally:
         conn.close()
     return written
+
+
+def save_verified_moomoo_body(db_path: Path, original: NewsItem, recovered: NewsItem) -> bool:
+    """Attach a same-page body only while the collected article version is current."""
+    probe = recovered.provider_metadata.get("mnr_content_probe", {})
+    if (
+        original.provider != "moomoo"
+        or original.id != recovered.id
+        or original.url != recovered.url
+        or original.title != recovered.title
+        or not recovered.raw_text
+        or probe.get("url") != original.url
+        or probe.get("evidence_level") != "full"
+        or probe.get("text_truncated")
+    ):
+        return False
+    conn = connect(db_path)
+    try:
+        cursor = conn.execute(
+            """UPDATE news_items
+               SET raw_text=?, content_version=?,
+                   provider_metadata=json_set(provider_metadata, '$.mnr_content_probe', json(?))
+               WHERE id=? AND content_version=? AND provider='moomoo'
+                 AND source_updated_at_utc IS ?
+                 AND (raw_text IS NULL OR trim(raw_text)='')""",
+            (recovered.raw_text, recovered.content_version(),
+             json.dumps(probe, ensure_ascii=False), original.id, original.content_version(),
+             original.source_updated_at_utc.isoformat(timespec="seconds") if original.source_updated_at_utc else None),
+        )
+        conn.commit()
+        return cursor.rowcount == 1
+    finally:
+        conn.close()
 
 
 def _insert_news_observation(

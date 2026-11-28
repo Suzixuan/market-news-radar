@@ -422,6 +422,8 @@ class NewsConfig(BaseModel):
     sec_symbols_per_round: int = 8
     sec_max_items_per_symbol: int = 30
     wallstreetcn_public_url: str = "https://wallstreetcn.com/live"
+    #: 新浪财经滚动条数（该源带正文，用于补 moomoo 只有标题的缺口）
+    sina_max_items: int = 40
 
     # --- M8.1：无 OpenD 自选股新闻同步（全部可配置，默认保守） ---
     watchlist_sync_enabled: bool = True

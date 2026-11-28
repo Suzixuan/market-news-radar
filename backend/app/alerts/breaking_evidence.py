@@ -674,7 +674,14 @@ def review_breaking(item: NewsItem, decision: AlertDecision, *, symbol_context: 
         and bool(decision.new_fact_zh)
     )
     if fact is None or not fact.eligible:
-        if not lead_bypass:
+        if not (item.raw_text or "").strip():
+            reason = fact.reason if fact else "headline_only_missing_verifiable_fact"
+            probe = item.provider_metadata.get("mnr_content_probe")
+            if isinstance(probe, dict) and probe.get("url") == item.url:
+                status = probe.get("content_status")
+                if isinstance(status, str) and re.fullmatch(r"[a-z0-9_]{1,60}", status):
+                    reason += ":" + status
+        elif not lead_bypass:
             reason = fact.reason if fact else "specific_source_bound_event_required"
         elif decision.evidence_ids != [item.id]:
             reason = "current_article_evidence_required"
@@ -779,13 +786,21 @@ def _render_lead_notice(item: NewsItem, decision: AlertDecision) -> str:
 def _render_ai_notice(item: NewsItem, decision: AlertDecision) -> str:
     """Trader-facing four-part message written by the model, rebinding only evidence."""
     symbols = "/".join(dict.fromkeys([*decision.primary_symbols, *decision.related_symbols]))
-    day = item.published_at_utc.astimezone(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d %H:%M %Z")
-    lag = ((item.persisted_at_utc or item.fetched_at_utc) - item.published_at_utc).total_seconds()
     label = "已确认" if decision.status_label == "已确认" else "重大线索"
-    age = f"{round(lag / 3600, 1)} 小时前" if lag >= 3600 else f"{max(1, int(lag / 60))} 分钟前"
-    timing = f"\n来源发布时间：{age}"
-    if lag > 900:
-        timing += "（补采，不是刚刚发生）"
+    if item.provider_metadata.get("published_time_precision") == "date":
+        day = item.source_time_raw or item.published_at_utc.date().isoformat()
+        publication = f"来源日期：{day}（具体时刻未知）"
+        timing = ""
+    else:
+        day = item.published_at_utc.astimezone(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d %H:%M %Z")
+        publication = f"原报道：{day}（美西）"
+        lag = ((item.persisted_at_utc or item.fetched_at_utc) - item.published_at_utc).total_seconds()
+        timing = ""
+        if lag >= 0:
+            age = f"{round(lag / 3600, 1)} 小时前" if lag >= 3600 else f"{max(1, int(lag / 60))} 分钟前"
+            timing = f"\n来源发布时间：{age}"
+            if lag > 900:
+                timing += "（补采，不是刚刚发生）"
     sections = [f"【发生了什么】\n{decision.new_fact_zh}"]
     if decision.why_it_matters_zh:
         sections.append(f"【为什么重要】\n{decision.why_it_matters_zh}")
@@ -795,7 +810,7 @@ def _render_ai_notice(item: NewsItem, decision: AlertDecision) -> str:
     if decision.uncertainty_zh:
         sections.append(f"【注意】\n{decision.uncertainty_zh}")
     body = "\n\n".join(sections)
-    return (f"🟠 {symbols}｜{label}\n\n{body}\n\n原报道：{day}（美西）{timing}\n来源：{item.url}")
+    return (f"🟠 {symbols}｜{label}\n\n{body}\n\n{publication}{timing}\n来源：{item.url}")
 
 
 def render_notice(item: NewsItem, decision: AlertDecision) -> str:

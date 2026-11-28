@@ -1,5 +1,12 @@
 # Market News Radar V1 — 项目进度
 
+## 2026-11-28 12:52 生产基线与待核任务同步
+
+- 生产为 0.28.48-source-evidence.1，发布后检查 6/6。源码 backend/app 和 config 已与生产包逐文件核对。发布清单位于 operations/release-20261128-source-evidence/release-manifest.json。
+- 每日自检已使用新版统一窗口报告。11/28 12:41 手动本地验证成功，下次定时为 11/29 08:05。
+- 待核任务保留原调度参数，跟随部署指针载入正式包，并以本地规则复核。12:51 实跑退出 0，6 条均待新证据，入队 0。隔离测试已验证确定性噪音结案、连续批次推进、日上限和原出站记录保持一致。
+- 自动跨站查找原发稿和有正文旧闻的跨天去重仍待接入。
+
 ## 2026-11-13 00:05 AI 判断已开启并完成首轮积压清理（当前）
 
 - 当前生产`0.28.13-db-lock-fix.1`/`7ff18b2`，AI（deepseek-flash）已真实调用。修三处阻塞：未注册 provider 工厂、launch.py 硬断言"AI必须关闭"、连接无 busy_timeout 导致启动时 database is locked。

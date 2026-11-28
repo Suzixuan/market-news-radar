@@ -14,7 +14,7 @@ from typing import Any, Iterable
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from app.alerts.decision import AlertDecision, DecisionService
+from app.alerts.decision import AlertDecision, DecisionService, explicitly_mentioned_symbols
 from app.alerts.novelty import (
     EventNoveltyGate,
     PriorStoryEvidence,
@@ -31,6 +31,7 @@ from app.db.database import (
     list_news_observation_sources,
     list_news_items,
     list_news_items_by_ids,
+    save_verified_moomoo_body,
 )
 from app.models.news import NewsItem
 
@@ -393,6 +394,7 @@ class AlertWorker:
             if (max_ai_evaluations is not None and ai_evaluations >= max_ai_evaluations
                     and self.decisions.available and not fast.get(item.id, False)):
                 continue
+            item = await self._prepare_item_for_evaluation(item)
             outcome = await self.evaluate_item(item)
             ai_evaluations += int(outcome.ai_evaluated)
             outbox_id = self.persist_outcome(item, outcome)
@@ -436,8 +438,46 @@ class AlertWorker:
         }
 
     async def process_item(self, item: NewsItem) -> str | None:
+        item = await self._prepare_item_for_evaluation(item)
         outcome = await self.evaluate_item(item)
         return self.persist_outcome(item, outcome)
+
+    async def _prepare_item_for_evaluation(self, item: NewsItem) -> NewsItem:
+        if item.provider != "moomoo" or (item.raw_text or "").strip():
+            return item
+        from app.alerts.breaking_evidence import extract_event
+        from app.services.moomoo_body import enrich_title_only
+
+        fact = extract_event(item)
+        if fact and fact.eligible:
+            return item
+        if not self._context_symbols(item) and not self._assess_rules(item).is_critical:
+            return item
+        try:
+            recovered = await enrich_title_only(item, self.news_db_path)
+            if recovered.raw_text and save_verified_moomoo_body(self.news_db_path, item, recovered):
+                return recovered
+            metadata = recovered.provider_metadata
+            if recovered.raw_text:
+                probe = dict(metadata.get("mnr_content_probe", {}))
+                if probe.get("evidence_level") == "full" and not probe.get("text_truncated"):
+                    probe["content_status"] = "source_version_not_current"
+                metadata = {**metadata, "mnr_content_probe": probe}
+            return item.model_copy(update={"provider_metadata": metadata})
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Moomoo source verification failed: %s", type(exc).__name__)
+            return item.model_copy(update={"provider_metadata": {
+                **item.provider_metadata,
+                "mnr_content_probe": {"url": item.url, "content_status": "probe_failed",
+                                      "evidence_level": "none"},
+            }})
+
+    def _context_symbols(self, item: NewsItem) -> list[str]:
+        context = self.policy.rules.watchlist.symbol_details if self.policy else self.decisions.symbol_context
+        assessed = self._assess_rules(item).candidate_symbols
+        hints = list(dict.fromkeys([*item.query_symbols, *assessed]))
+        matched = explicitly_mentioned_symbols(item, hints, symbol_context=context)
+        return list(dict.fromkeys([*item.related_symbols, *(s for s in hints if s.upper() in matched)]))
 
     async def review_pending_once(self, *, article_ids: Iterable[str] | None = None,
                                   limit: int = 20) -> list[tuple[NewsItem, PolicyOutcome]]:
@@ -464,16 +504,30 @@ class AlertWorker:
         return [(item, await self.evaluate_item(item)) for item in items]
 
     async def evaluate_item(self, item: NewsItem) -> PolicyOutcome:
+        # Per-article reviewer memory; never let a previous article's verdict leak in.
+        self._last_review = {}
         ai_started = self.clock()
-        try:
-            from app.services.moomoo_body import enrich_title_only
-            item = await enrich_title_only(item, self.news_db_path)
-        except Exception:
-            logging.getLogger(__name__).warning('title-only body recovery failed; original item kept')
+        context_symbols = self._context_symbols(item)
         # Tiering: no candidate symbol -> cheap screen first (industry / macro rows).
+        # Editorial shapes (buy/sell questions, "why is it moving", gossip) never claim a
+        # fact, so they can never gain evidence; dismissing them here keeps the review
+        # backlog for rows that are genuinely missing proof.
         try:
-            candidates = set(item.related_symbols or ())
-            if self.decisions.available and not candidates:
+            from app.alerts.non_event import classify_non_event
+            from app.alerts.decision import review_pending
+            non_event = classify_non_event(item.title, item.raw_text)
+            if non_event:
+                dismissed = review_pending(f'non_event:{non_event}').model_copy(
+                    update={'action': 'SILENT',
+                            'reason_if_not_pushed': f'non_event:{non_event}'})
+                return PolicyOutcome(decision=dismissed, rule=RuleAssessment(candidate_symbols=()),
+                                     ai_evaluated=False, novelty=None,
+                                     evaluation_started_at=self.clock(),
+                                     evaluation_finished_at=self.clock())
+        except Exception:
+            logging.getLogger(__name__).info('non-event filter skipped; full evaluation continues')
+        try:
+            if self.decisions.available and not context_symbols:
                 from app.alerts.decision import build_decision_payload, review_pending
                 watch = self.policy.rules.watchlist.symbol_details if self.policy else self.decisions.symbol_context
                 screen_payload = build_decision_payload(item, previous_facts=[], symbol_context=watch)
@@ -486,13 +540,7 @@ class AlertWorker:
                                          evaluation_started_at=self.clock(), evaluation_finished_at=self.clock())
         except Exception:
             logging.getLogger(__name__).info('screen pass skipped; full evaluation continues')
-        previous = self.store.previous_facts(item.related_symbols)
-        try:
-            prior_story = self._same_event_history(item, hours=48, limit=5)
-            if prior_story:
-                previous = [*previous, *prior_story]
-        except Exception:
-            logging.getLogger(__name__).info('same-event history unavailable; continuing')
+        previous = self.store.previous_facts(context_symbols, limit=5)
         # NOTE 2026-11-16: the title-only screen layer was removed. It silently dropped
         # 32 candidates in 4h before the model ever saw them - exactly the rule-based
         # filtering the product must not do. Every candidate now reaches the model.
@@ -586,14 +634,20 @@ class AlertWorker:
         # Freshness gate: a backfilled article can carry a new persisted_at but old
         # published_at (msg659: published 11-18, collected 11-25, shipped at 165h).
         # Anything older than the window is recorded but not pushed as breaking news.
-        if decision.action == 'BREAKING' and item.published_at_utc is not None:
+        if decision.action in {'BREAKING', 'MATERIAL_UPDATE'} and item.published_at_utc is not None:
             age_hours = (self.clock() - item.published_at_utc).total_seconds() / 3600
             if age_hours > STALE_PUSH_HOURS:
-                decision = decision.model_copy(update={
-                    'action': 'SILENT',
-                    'reason_if_not_pushed': f'stale_backfill:{int(age_hours)}h'})
-                logging.getLogger(__name__).info('stale backfill suppressed: %.1fh %s',
-                                                 age_hours, item.title[:60])
+                # A materially new stage may still ship; a recap may not. msg661 was a
+                # 165h-old CNBC recap that slipped through as MATERIAL_UPDATE.
+                if decision.action == 'BREAKING' or not _carries_new_stage(decision.new_fact_zh, previous):
+                    # Old news must not auto-ship, but it must not be silently dropped
+                    # either: park it for explicit review so a genuine backfilled event
+                    # can still be recovered by a human or a later pass.
+                    decision = decision.model_copy(update={
+                        'action': 'REVIEW_PENDING',
+                        'reason_if_not_pushed': f'stale_backfill:{int(age_hours)}h'})
+                    logging.getLogger(__name__).info('stale backfill parked: %.1fh %s',
+                                                     age_hours, item.title[:60])
         if decision.action in {'BREAKING', 'MATERIAL_UPDATE'} and self.decisions.available:
             try:
                 duplicate = await self._ai_recent_duplicate(item, decision)
@@ -609,6 +663,12 @@ class AlertWorker:
                         'reason_if_not_pushed': 'duplicate_update_without_new_fact:' + duplicate})
             except Exception:
                 logging.getLogger(__name__).info('same-event check unavailable')
+        if (item.provider == "moomoo" and not (item.raw_text or "").strip()
+                and decision.action in {"BREAKING", "MATERIAL_UPDATE"}):
+            from app.alerts.breaking_evidence import review_breaking
+
+            context = self.policy.rules.watchlist.symbol_details if self.policy else self.decisions.symbol_context
+            decision, _ = review_breaking(item, decision, symbol_context=context)
         if (decision.action == 'BREAKING' and decision.analysis_mode == 'ai'
                 and self.decisions.available and decision.reason_if_not_pushed is None):
             decision = await self._independent_review(item, decision, previous)
@@ -723,10 +783,13 @@ class AlertWorker:
                 (item.id, item.content_version())
             ) or build_event_id(item, provisional)
         try:
+            review_info = getattr(self, '_last_review', None) or {}
             self.store.record_judgement(
                 article_id=item.id, action=decision.action,
                 analysis_mode=decision.analysis_mode, new_fact=decision.new_fact_zh or '',
-                event_key=event_id)
+                event_key=event_id,
+                review_verdict=review_info.get('verdict'),
+                review_issues=review_info.get('issues') or [])
             self.store.record_verification(
                 article_id=item.id,
                 subject='/'.join(decision.primary_symbols or []),
@@ -770,6 +833,7 @@ class AlertWorker:
             from app.alerts.independent_review import review_decision
             review = await review_decision(
                 api_key=key, item=item,
+                budget_authorizer=getattr(self.decisions, 'budget_authorizer', None),
                 decision_text={'action': decision.action, 'symbols': decision.primary_symbols,
                                'new_fact': decision.new_fact_zh,
                                'why': decision.why_it_matters_zh,
@@ -777,6 +841,11 @@ class AlertWorker:
                 previous_facts=previous,
                 on_call=self._record_ai_call)
             summary = '; '.join(f"{issue.field}:{issue.problem[:40]}" for issue in review.issues[:2])
+            # Keep the verdict so judgement_log records what the reviewer actually said.
+            # Without this the whole review column stayed NULL and unable to audit.
+            self._last_review = {'verdict': review.verdict,
+                                 'issues': [issue.model_dump() for issue in review.issues],
+                                 'duplicate_of': review.duplicate_of}
             if review.verdict == 'downgrade':
                 return decision.model_copy(update={
                     'action': 'SILENT',
@@ -793,6 +862,8 @@ class AlertWorker:
     def _record_ai_call(self, record: dict) -> None:
         """One ai_call_log row per model call; accounting must not break the worker."""
         try:
+            record = dict(record)
+            record.pop("detail", None)
             self.store.record_ai_call(**record)
         except Exception:
             logging.getLogger(__name__).info('ai call accounting skipped')
@@ -868,7 +939,10 @@ class AlertWorker:
         with self.store.connect() as db:
             rows = db.execute(
                 "SELECT id, decision_json FROM outbox WHERE channel='telegram' "
-                "AND status IN ('accepted', 'pending', 'sending') AND created_at_utc>=?",
+                # delivery_unknown means the message may already be visible to the user;
+                # excluding it let NVDA notify six times in one morning.
+                "AND status IN ('accepted', 'pending', 'sending', 'delivery_unknown') "
+                "AND created_at_utc>=?",
                 (cutoff,)).fetchall()
         priors = []
         for row in rows:
@@ -906,7 +980,10 @@ class AlertWorker:
         with self.store.connect() as db:
             rows = db.execute(
                 "SELECT id, decision_json FROM outbox WHERE channel='telegram' "
-                "AND status IN ('accepted', 'pending', 'sending') AND created_at_utc>=?",
+                # Same reason as _ai_recent_duplicate: an unknown receipt is still a
+                # notification the user may have seen.
+                "AND status IN ('accepted', 'pending', 'sending', 'delivery_unknown') "
+                "AND created_at_utc>=?",
                 (cutoff,)).fetchall()
         for row in rows:
             try:

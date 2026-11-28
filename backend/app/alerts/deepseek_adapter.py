@@ -419,8 +419,16 @@ class DeepSeekDecisionAdapter:
             self.last_audit = {'article_id': article_id,
                                'failure': {'reason': 'ai_circuit_open'},
                                'circuit_until': self._circuit_open_until}
-            self._emit_call(purpose=purpose, status="failed", article_id=article_id,
-                            error_code="circuit_open")
+            # One log row per outage, not one per skipped article: during the 06:46
+            # transport outage this wrote 61 identical rows and buried real failures.
+            now = time.monotonic()
+            if now - getattr(self, '_circuit_last_logged', 0.0) >= 60.0:
+                self._circuit_last_logged = now
+                self._circuit_skipped = 0
+                self._emit_call(purpose=purpose, status="failed", article_id=article_id,
+                                error_code="circuit_open")
+            else:
+                self._circuit_skipped = getattr(self, '_circuit_skipped', 0) + 1
             raise RuntimeError('ai_circuit_open')
         self.last_audit = {"article_id": article_id, "theme_enabled": self.theme_enabled}
         body = self.body(payload)
