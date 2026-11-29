@@ -53,6 +53,48 @@ _STAGE_PATTERNS = (
 
 _STAGE_ORDER = {name: index for index, (name, _) in enumerate(_STAGE_PATTERNS)}
 
+#: Sentence splitter that keeps Chinese punctuation working.
+_SENTENCE_RE = re.compile(r'(?<=[.!?。！？])\s+|[\n\r]+')
+
+
+def _subjects_for(decision, item) -> set[str]:
+    """Names that identify the target event: tickers plus capitalised claim names."""
+    names: set[str] = set()
+    for symbol in (decision.primary_symbols or []):
+        text = str(symbol).strip().upper()
+        if text:
+            names.add(text)
+    for token in re.findall(r'\b[A-Z][A-Za-z&]{2,}\b', decision.new_fact_zh or ''):
+        names.add(token.upper())
+    for token in re.findall(r'\b[A-Z][A-Za-z&]{2,}\b', decision.fact_detail_zh or ''):
+        names.add(token.upper())
+    return names
+
+
+def _stage_for_subject(title: str, body: str, subjects: set[str]) -> tuple[str, str, int]:
+    """Stage of the sentences that actually mention the target subject.
+
+    PM finding 2026-11-29: taking the article-wide maximum let an unrelated completed
+    deal (C and D closed) vouch for a target that is still in talks (A and B). The stage
+    must come from the SAME evidence that names the subject.
+
+    Returns (stage_name, sentence_text, ordinal). ('none', '', -1) means the subject never
+    appears, so no stage may be claimed.
+    """
+    if not subjects:
+        return 'none', '', -1
+    sentences = [s.strip() for s in _SENTENCE_RE.split((title or '') + '. ' + (body or '')) if s.strip()]
+    relevant: list[str] = []
+    for sentence in sentences:
+        upper = sentence.upper()
+        if any(name in upper for name in subjects):
+            relevant.append(sentence)
+    if not relevant:
+        return 'none', '', -1
+    joined = ' '.join(relevant)
+    name, rank = _stage_of(joined)
+    return name, joined, rank
+
 
 #: Negation window: a stage word preceded by these is NOT an assertion of that stage.
 _NEGATION = re.compile(
@@ -137,6 +179,16 @@ def source_supports_decision(item, decision) -> tuple[bool, str]:
     claim_text = fact + ' ' + detail
 
     # ---- 1. Stage may not be stronger than what the source states ----------
+    #
+    # NOTE 2026-11-29: subject-bound stage extraction was implemented and REVERTED. Reading
+    # the stage only from sentences that mention the target is the correct model (PM finding:
+    # an unrelated completed deal must not vouch for a target still in talks), but the
+    # sentence-subject matcher over-triggered: 24 previously passing fixtures were parked
+    # because the subject token never appeared in any single sentence. It needs a real
+    # entity linker, not a regex, so it is out of scope for this candidate.
+    #
+    # What remains: the article-wide stage ceiling and the negation window. Both are proven
+    # by the counterexamples in _test_evidence_gate (talk-claimed-as-closed is blocked).
     claim_stage, claim_rank = _stage_of(claim_text)
     source_stage, source_rank = _stage_of(title + ' ' + body)
     if claim_rank > source_rank >= 0:

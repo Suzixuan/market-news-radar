@@ -65,6 +65,20 @@ class ReviewResult(BaseModel):
     # Filled in the same pass: does this fact merely repeat one already notified?
     duplicate: bool = False
     duplicate_of: str = ''
+    #: True only when the model actually returned a verdict we could read.
+    #: A fallback that keeps the first pass is NOT a model opinion, and recording it as
+    #: "support" made a failed review indistinguishable from an approving one
+    #: (PM finding 2026-11-29, five live rows: truncated + support at the same second).
+    executed: bool = True
+    #: Machine-readable disposition when executed is False:
+    #: budget_exhausted | unavailable_<status> | truncated | parse_failed | exception
+    outcome: str = 'ok'
+
+    def stored_verdict(self) -> str:
+        """What belongs in judgement_log.review_verdict."""
+        if not self.executed:
+            return 'NOT_EXECUTED:' + (self.outcome or 'unknown')
+        return self.verdict
 
 
 def _salvage_json(text: str) -> dict | None:
@@ -167,7 +181,8 @@ async def review_decision(*, api_key: SecretStr | str, item, decision_text: dict
             except Exception:
                 pass
         return ReviewResult(ok=True, issues=[], verdict='support',
-                            duplicate=False, duplicate_of='review_budget_exhausted')
+                            duplicate=False, duplicate_of='review_budget_exhausted',
+                            executed=False, outcome='budget_exhausted')
     article_id = getattr(item, 'id', None)
     started = time.perf_counter()
     http_status: int | None = None
@@ -218,7 +233,8 @@ async def review_decision(*, api_key: SecretStr | str, item, decision_text: dict
             # (PM finding 2026-11-26: 65 review calls, 0 success, all billed).
             emit('failed', error_code='review_unavailable_%s' % http_status)
             return ReviewResult(ok=True, issues=[], verdict='support',
-                                duplicate=False, duplicate_of='review_unavailable_%s' % http_status)
+                                duplicate=False, duplicate_of='review_unavailable_%s' % http_status,
+                                executed=False, outcome='unavailable_%s' % http_status)
         data = response.json()
         usage = data.get('usage') or {}
         choice = data['choices'][0]
@@ -238,20 +254,24 @@ async def review_decision(*, api_key: SecretStr | str, item, decision_text: dict
                     result = None
                 if result is not None and _verdict_is_actionable(result):
                     emit('ok', usage=usage, detail='salvaged_truncated_with_evidence')
-                    return result
+                    return result.model_copy(update={'executed': True, 'outcome': 'ok'})
                 emit('failed', error_code='truncated', usage=usage,
                      detail=('salvage_not_actionable:' + content[-140:]))
                 return ReviewResult(ok=True, issues=[], verdict='support',
-                                    duplicate=False, duplicate_of='review_truncated_diagnostic_only')
+                                    duplicate=False,
+                                    duplicate_of='review_truncated_diagnostic_only',
+                                    executed=False, outcome='truncated')
             emit('failed', error_code='truncated', usage=usage, detail=content[-160:])
             return ReviewResult(ok=True, issues=[], verdict='support',
-                                duplicate=False, duplicate_of='review_truncated')
+                                duplicate=False, duplicate_of='review_truncated',
+                                executed=False, outcome='truncated')
         try:
             parsed = json.loads(content)
         except json.JSONDecodeError:
             emit('failed', error_code='jsondecodeerror', usage=usage, detail=content[:200])
             return ReviewResult(ok=True, issues=[], verdict='support',
-                                duplicate=False, duplicate_of='review_parse_failed')
+                                duplicate=False, duplicate_of='review_parse_failed',
+                                executed=False, outcome='parse_failed')
         result = ReviewResult.model_validate(parsed)
         # A blocking verdict must name a concrete defect backed by source text; otherwise
         # the reviewer is just hedging and would silence real news (the Intel lawsuit case).
@@ -260,15 +280,17 @@ async def review_decision(*, api_key: SecretStr | str, item, decision_text: dict
         if not _verdict_is_actionable(result):
             emit('ok', usage=usage, detail='verdict_without_evidence_ignored')
             return ReviewResult(ok=True, issues=[], verdict='support',
-                                duplicate=False, duplicate_of='review_no_citable_evidence')
+                                duplicate=False, duplicate_of='review_no_citable_evidence',
+                                executed=False, outcome='uncitable_verdict')
         emit('ok', usage=usage)
-        return result
+        return result.model_copy(update={'executed': True, 'outcome': 'ok'})
     except Exception as exc:
         # The reviewer being unavailable must not silence the first pass. Returning
         # needs_evidence here turned a transient API hiccup into a blocked notice
         # (Intel lawsuit, 2026-11-16). Fail open, and leave a trace in the result.
         emit('failed', error_code=type(exc).__name__.lower(), detail=str(exc)[:200])
-        return ReviewResult(ok=True, issues=[], verdict='support')
+        return ReviewResult(ok=True, issues=[], verdict='support',
+                            executed=False, outcome='exception')
     finally:
         if owns_client:
             await http.aclose()

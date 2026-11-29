@@ -806,16 +806,13 @@ class AlertWorker:
             ) or build_event_id(item, provisional)
         try:
             review_info = getattr(self, '_last_review', None) or {}
-            # Prefix the stored verdict with whether the reviewer actually ran, so a later
-            # reader can tell "model agreed" from "no verdict was produced".
-            stored_verdict = review_info.get('verdict')
-            if review_info and not review_info.get('executed', True):
-                stored_verdict = 'NOT_EXECUTED:' + str(review_info.get('fallback_reason') or 'unknown')
+            # review.verdict already carries the NOT_EXECUTED: prefix when the model did
+            # not produce a readable verdict, so downstream reads one unambiguous string.
             self.store.record_judgement(
                 article_id=item.id, action=decision.action,
                 analysis_mode=decision.analysis_mode, new_fact=decision.new_fact_zh or '',
                 event_key=event_id,
-                review_verdict=stored_verdict,
+                review_verdict=review_info.get('verdict'),
                 review_issues=review_info.get('issues') or [])
             self.store.record_verification(
                 article_id=item.id,
@@ -870,13 +867,16 @@ class AlertWorker:
             summary = '; '.join(f"{issue.field}:{issue.problem[:40]}" for issue in review.issues[:2])
             # Record WHETHER the review ran and WHAT it concluded as two separate facts.
             # A verdict of "support" alone cannot distinguish "the model agreed" from "the
-            # call never happened and a fallback filled the field" (PM finding 2026-11-29).
+            # call was truncated / refused and a fallback filled the field"
+            # (PM finding 2026-11-29: five live rows showed truncated + support at the
+            # same second).
             self._last_review = {
-                'executed': True,
-                'verdict': review.verdict,
+                'executed': review.executed,
+                'outcome': review.outcome,
+                'verdict': review.stored_verdict(),
                 'issues': [issue.model_dump() for issue in review.issues],
                 'duplicate_of': review.duplicate_of,
-                'fallback_reason': review.duplicate_of if review.duplicate_of else None,
+                'fallback_reason': review.outcome if not review.executed else None,
             }
             if review.verdict == 'downgrade':
                 return decision.model_copy(update={
@@ -892,7 +892,8 @@ class AlertWorker:
             # later reads like "support".
             from app.alerts.independent_review import ReviewResult
             self._last_review = {'executed': False,
-                                 'verdict': ReviewResult().verdict,
+                                 'outcome': 'exception',
+                                 'verdict': 'NOT_EXECUTED:exception',
                                  'issues': [],
                                  'duplicate_of': 'review_exception',
                                  'fallback_reason': 'review_exception'}
@@ -1479,6 +1480,7 @@ class AlertWorker:
             )
             queued += int(outbox_id is not None)
         return {"status": "ok", "checked": checked, "queued_edits": queued}
+
 
 
 
